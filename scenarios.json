@@ -288,6 +288,21 @@
           }
         }
       ]
+    },
+    {
+      "name": "a removed event cannot be read by the household, and can be again if it comes back; a cancelled date of a repeating event still can",
+      "members": { "parent": "adult", "kid": "child" },
+      "steps": [
+        {"action": "seedRaw", "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, created_by, created_at, updated_at, source_ref_id) VALUES ('rm-1', ?, '2030-01-01', '2030-01-01', 1, 'automation', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'ref:rm-1')", "params": ["Referral"]},
+        {"action": "db", "as": "kid", "sql": "SELECT id FROM app_calendar__events WHERE id = 'rm-1'", "expect": {"status": 200, "rowCount": 1}},
+        {"action": "seedRaw", "sql": "UPDATE app_calendar__events SET is_cancelled = 1 WHERE id = 'rm-1'"},
+        {"action": "db", "as": "kid", "sql": "SELECT id FROM app_calendar__events WHERE id = 'rm-1'", "expect": {"status": 200, "rowCount": 0}},
+        {"action": "db", "as": "parent", "sql": "SELECT id FROM app_calendar__events WHERE id = 'rm-1'", "expect": {"status": 200, "rowCount": 0}},
+        {"action": "seedRaw", "sql": "UPDATE app_calendar__events SET is_cancelled = 0 WHERE id = 'rm-1'"},
+        {"action": "db", "as": "kid", "sql": "SELECT id FROM app_calendar__events WHERE id = 'rm-1'", "expect": {"status": 200, "rowCount": 1}},
+        {"action": "seedRaw", "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, created_by, created_at, updated_at, recurring_event_id, original_date, is_cancelled) VALUES ('rm-override', ?, '2030-02-01', '2030-02-01', 1, 'automation', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'a-series', '2030-02-01', 1)", "params": ["Swim"]},
+        {"action": "db", "as": "kid", "sql": "SELECT id FROM app_calendar__events WHERE id = 'rm-override'", "expect": {"status": 200, "rowCount": 1}}
+      ]
     }
   ]
 }

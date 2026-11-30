@@ -746,6 +746,7 @@ function eventsForRange(rangeStart, rangeEnd, { filtered = true, spread = true }
   }
   for (const ev of localEvents) {
     if (ev.recurring_event_id) continue;
+    if (ev.is_cancelled) continue; // removed by a rule or an assistant
     if (!ev.recurrence) {
       if (ev.start_date <= rangeEnd && ev.end_date >= rangeStart)
         results.push({ ...ev, _date: ev.start_date });

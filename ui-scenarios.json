@@ -839,6 +839,22 @@
         { "action": "expectText", "text": "9 AM \u2013 10 AM", "selector": "[data-testid=\"event-detail\"]" },
         { "action": "click", "selector": "[data-testid=\"event-detail-dismiss\"]" }
       ]
+    },
+    {
+      "name": "a removed one-off event is not shown to anyone, the person who made it included",
+      "members": { "parent": "adult", "kid": "child" },
+      "steps": [
+        { "action": "seedRaw", "sql": "INSERT INTO app_calendar__events (id, title, description, start_date, end_date, all_day, created_by, created_at, updated_at, source_ref_id, is_cancelled) VALUES ('ui-live', ?, ?, date('now'), date('now'), 1, 'automation', datetime('now'), datetime('now'), 'ref:ui-live', 0)", "params": ["Library Day", "Bring the books"] },
+        { "action": "seedRaw", "sql": "INSERT INTO app_calendar__events (id, title, description, start_date, end_date, all_day, created_by, created_at, updated_at, source_ref_id, is_cancelled) VALUES ('ui-removed', ?, ?, date('now'), date('now'), 1, 'automation', datetime('now'), datetime('now'), 'ref:ui-removed', 1)", "params": ["Private Referral", "Dr. Lee"] },
+        {"action": "seedRaw", "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, created_by, created_at, updated_at, is_cancelled) VALUES ('ui-own', ?, date('now'), date('now'), 1, ?, datetime('now'), datetime('now'), 1)", "params": ["My Cancelled Lunch", "{{parent}}"]},
+        { "action": "open", "as": "kid" },
+        { "action": "expectText", "text": "Library Day", "as": "kid" },
+        { "action": "expectNoText", "text": "Private Referral", "as": "kid" },
+        { "action": "open", "as": "parent" },
+        { "action": "expectText", "text": "Library Day", "as": "parent" },
+        { "action": "expectNoText", "text": "Private Referral", "as": "parent" },
+        { "action": "expectNoText", "text": "My Cancelled Lunch", "as": "parent" }
+      ]
     }
   ]
 }

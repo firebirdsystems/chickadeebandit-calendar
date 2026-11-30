@@ -444,6 +444,12 @@ describe.skipIf(!manifest.automation_actions)("automation_actions match the migr
       expect(glance).toContain("is_cancelled = 0");
     });
 
+    it("takes the entry out of the household's reach, not only off the screen", () => {
+      // scenarios.json proves it against the real policy.
+      expect(manifest.row_policies.events.visibility_column).toBe("audience");
+      expect(manifest.row_policies.events.everyone_values).not.toContain("removed");
+    });
+
     it("is scoped to exactly the one entry the source app made", () => {
       // source_ref_id carries a plain UNIQUE index (005_source_ref.sql), so
       // this can match at most one row. Any looser predicate — a date, a title
