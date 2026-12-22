@@ -4,7 +4,7 @@ import {
   p2, toDateStr, parseLD, addDaysObj, addDayStr, daysBetween, getWeekStart,
   timeToMins, fmtTime, fmtDate, fmtDateShort,
   normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays, drawnSpanMins,
-  describeRecurrence, advanceCursor, occurrencesInRange,
+  describeRecurrence, occurrencesInRange, seriesDates, parseRule, firstChosenDay, attendeeIds, moveExceptions,
   memberIdsOf, eventsOverlap, findMemberConflicts, searchableFields,
   SNAP_MINS, DEFAULT_DURATION_MINS,
   minsToTime, snapMins, pxToMins, eventSpanMins, isDraggableSpan, MAX_END_MINS,
@@ -14,7 +14,7 @@ import {
   isSeriesOccurrence, isSeriesException, dragMayChangeDay, splitRecurrence,
   seriesConflictCandidate,
   AUTOSCROLL_ZONE_PX, AUTOSCROLL_MAX_PX,
-  exceptionsBySeries, updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
+  exceptionsBySeries, expandEvents, splitSeriesAt, effectiveScope, repeatChoice, ruleFromForm, updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
 } from "../src/logic.js";
 
 // ── Two exceptions to one occurrence ──────────────────────────────────────────
@@ -463,36 +463,17 @@ describe("findMemberConflicts", () => {
   });
 });
 
-// ── advanceCursor ─────────────────────────────────────────────────────────────
-
-describe("advanceCursor", () => {
-  const d = (s) => { const [y,m,day] = s.split("-").map(Number); return new Date(y, m-1, day); };
-
-  it("advances by 1 day for daily", () => {
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "daily" }))).toBe("2025-06-16");
-  });
-
-  it("advances by interval days for daily", () => {
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "daily", interval: 3 }))).toBe("2025-06-18");
-  });
-
-  it("advances by 7 days for weekly (single day)", () => {
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "weekly" }))).toBe("2025-06-22");
-  });
-
-  it("finds next matching weekday for multi-day weekly", () => {
-    // June 15 = Sunday; next in [mon, wed, fri] is Monday June 16
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "weekly", days: ["mon", "wed", "fri"] }))).toBe("2025-06-16");
-  });
-
-  it("advances by 1 month for monthly", () => {
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "monthly" }))).toBe("2025-07-15");
-  });
-
-  it("advances by 1 year for yearly", () => {
-    expect(toDateStr(advanceCursor(d("2025-06-15"), { freq: "yearly" }))).toBe("2026-06-15");
-  });
-});
+/** The date after `d`: a slow, separate reading of the rule to check against. */
+function advanceCursor(d, { freq, interval = 1, days = [] }) {
+  const on = (n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  if (freq === "daily") return on(interval);
+  if (freq === "monthly") return new Date(d.getFullYear(), d.getMonth() + interval, d.getDate());
+  if (freq === "yearly") return new Date(d.getFullYear() + interval, d.getMonth(), d.getDate());
+  if (days.length < 2) return on(7 * interval);
+  const sel = days.map((x) => ["sun", "mon", "tue", "wed", "thu", "fri", "sat"].indexOf(x)).sort((a, b) => a - b);
+  const next = sel.find((x) => x > d.getDay());
+  return on(next !== undefined ? next - d.getDay() : 7 * interval - d.getDay() + sel[0]);
+}
 
 describe("searchableFields", () => {
   it("matches on location and description, not just the event title", () => {
@@ -1591,5 +1572,256 @@ describe("occurrencesInRange", () => {
           .toEqual(walk(start, rule, "2026-01-20", "2026-04-02"));
       }
     }
+  });
+});
+
+// ── What is on these days ─────────────────────────────────────────────────────
+
+describe("expandEvents", () => {
+  const series = (o = {}) => ({
+    id: "s", title: "Lesson", start_date: "2026-09-07", end_date: "2026-09-07", start_time: "10:00", end_time: "11:00",
+    recurrence: '{"freq":"weekly","interval":1}', updated_at: "1", attendee_ids: '["mia"]', ...o,
+  });
+  const exception = (original_date, day, o = {}) => ({
+    id: `x-${original_date}`, recurring_event_id: "s", original_date, start_date: day, end_date: day,
+    start_time: "10:00", end_time: "11:00", updated_at: "1", attendee_ids: '["mia"]', ...o,
+  });
+  const days = (rows, from, to) => expandEvents(rows, from, to).map((e) => [e.id, e.start_date, e.end_date]);
+
+  it("shows a moved occurrence where it went, in a range its own date is outside", () => {
+    const rows = [series(), exception("2026-09-14", "2026-10-01")];
+    expect(days(rows, "2026-10-01", "2026-10-01")).toEqual([["x-2026-09-14", "2026-10-01", "2026-10-01"]]);
+    expect(expandEvents(rows, "2026-10-01", "2026-10-01")[0]).toMatchObject({ _primaryId: "s", _occDate: "2026-09-14" });
+    expect(days(rows, "2026-09-14", "2026-09-14")).toEqual([]);
+  });
+
+  it("leaves out an exception the rule no longer makes a date for, and a cancelled one", () => {
+    const ended = series({ recurrence: '{"freq":"weekly","interval":1,"end_date":"2026-09-10"}' });
+    expect(days([ended, exception("2026-09-14", "2026-10-01")], "2026-10-01", "2026-10-01")).toEqual([]);
+    expect(days([series(), exception("2026-09-15", "2026-10-01")], "2026-10-01", "2026-10-01")).toEqual([]);
+    expect(days([series(), exception("2026-09-14", "2026-09-14", { is_cancelled: 1 })], "2026-09-14", "2026-09-14")).toEqual([]);
+  });
+
+  it("has a several-day occurrence on its later days, once", () => {
+    const twoDays = series({ end_date: "2026-09-08" });
+    expect(days([twoDays], "2026-09-15", "2026-09-15")).toEqual([["s", "2026-09-14", "2026-09-15"]]);
+    expect(days([twoDays], "2026-09-14", "2026-09-15")).toEqual([["s", "2026-09-14", "2026-09-15"]]);
+    const tuesday = { start_date: "2026-09-15", end_date: "2026-09-15", start_time: "10:00", end_time: "11:00" };
+    expect(findMemberConflicts(tuesday, ["mia"], expandEvents([twoDays], "2026-09-15", "2026-09-15"))).toHaveLength(1);
+  });
+
+  it("passes over a rule that is not one, without losing the rest", () => {
+    const bad = ["nonsense", "null", "[]", '"weekly"'].map((recurrence, i) => series({ id: `b${i}`, recurrence }));
+    expect(days([...bad, series()], "2026-09-14", "2026-09-14").map(([id]) => id)).toEqual(["s"]);
+    for (const rule of ['{"freq":"never"}', '{"freq":"weekly","interval":1.5}', '{"freq":"daily","interval":0}']) {
+      expect(days([series({ recurrence: rule })], "2026-09-01", "2026-12-31"), rule).toHaveLength(1);
+    }
+    for (const rule of ['{"freq":"weekly","days":"mon"}', '{"freq":"weekly","end_date":5}', '{"freq":"weekly","days":[1,null]}']) {
+      expect(days([series({ recurrence: rule })], "2026-09-14", "2026-09-14"), rule).toHaveLength(1);
+    }
+  });
+
+  it("keeps a row with no real date off every day, and one that ends before it starts on its start", () => {
+    const one = (o) => ({ id: "e", start_date: "2026-09-14", end_date: "2026-09-14", ...o });
+    expect(days([one({ start_date: '2026-09-14"><img src=x>' }), one({ start_date: "" })], "2026-09-01", "2026-09-30")).toEqual([]);
+    expect(days([one({ end_date: "2026-09-10" })], "2026-09-13", "2026-09-20")).toEqual([["e", "2026-09-14", "2026-09-14"]]);
+  });
+
+  it("does not pile up occurrences that outlast their own rule", () => {
+    const daily = series({ end_date: "2027-09-07", recurrence: '{"freq":"daily"}' });
+    expect(days([daily], "2026-12-31", "2026-12-31")).toHaveLength(8);
+  });
+});
+
+describe("eventsOverlap across midnight", () => {
+  const night = { start_date: "2026-09-14", start_time: "22:00", end_date: "2026-09-15", end_time: "06:00" };
+  const at = (start_time, end_time) => ({ start_date: "2026-09-15", end_date: "2026-09-15", start_time, end_time });
+  it("compares the hours, not just the days", () => {
+    expect(eventsOverlap(night, at("05:00", "07:00"))).toBe(true);
+    expect(eventsOverlap(night, at("10:00", "11:00"))).toBe(false);
+    expect(eventsOverlap({ ...night, end_time: "00:00" }, { ...at(null, null), all_day: 1 })).toBe(false);
+    expect(eventsOverlap({ ...night, end_time: null }, at("10:00", "11:00"))).toBe(true);
+  });
+});
+
+describe("splitting a series at a date", () => {
+  const primary = { id: "s", start_date: "2026-09-07", end_date: "2026-09-08", recurrence: '{"freq":"weekly","interval":1,"end_type":"count","count":10}' };
+
+  it("opens the form on the rest of the series, over as many days as an occurrence covers", () => {
+    const t = editTargetFor({ primary, override: null, scope: "following", occDate: "2026-09-28" });
+    expect(t).toMatchObject({ start_date: "2026-09-28", end_date: "2026-09-29" });
+    expect(JSON.parse(t.recurrence).count).toBe(7);
+    expect(JSON.parse(splitSeriesAt(primary, "2026-09-28").head)).toEqual({ freq: "weekly", interval: 1, end_type: "date", end_date: "2026-09-27" });
+    expect(editTargetFor({ primary, override: null, scope: "this", occDate: "2026-09-28" }))
+      .toMatchObject({ end_date: "2026-09-29" });
+  });
+
+  it("opens one date of a series as an event that does not repeat, so it can move to any day", () => {
+    const onTue = { id: "s", start_date: "2027-01-05", end_date: "2027-01-05", recurrence: '{"freq":"weekly","interval":1,"days":["tue"]}' };
+    const t = editTargetFor({ primary: onTue, override: null, scope: "this", occDate: "2027-01-19" });
+    expect(t.recurrence).toBe(null);
+    const rule = ruleFromForm({ repeat: repeatChoice(parseRule(t.recurrence)), startDate: "2027-01-21", from: parseRule(t.recurrence) });
+    expect(firstChosenDay("2027-01-21", rule)).toBe("2027-01-21");
+  });
+
+  it("does not hold a moved start to a single day stored under a choice that shows no days", () => {
+    const from = parseRule('{"freq":"weekly","interval":2,"days":["tue"]}');
+    const rule = ruleFromForm({ repeat: repeatChoice(from), endType: "never", startDate: "2026-03-11", from });
+    expect(rule).toMatchObject({ freq: "weekly", interval: 2 });
+    expect(firstChosenDay("2026-03-11", rule)).toBe("2026-03-11");
+  });
+
+  it("an event stored to end before it starts still clashes with what is on when it starts", () => {
+    const at = (start_time, end_time) => ({ start_date: "2026-12-21", end_date: "2026-12-21", start_time, end_time });
+    expect(eventsOverlap(at("22:00", "01:00"), at("22:15", "22:45"))).toBe(true);
+    expect(eventsOverlap(at("22:00", "01:00"), at("23:15", "23:45"))).toBe(false);
+  });
+
+  it("takes what came before off a count stored as text", () => {
+    const text = { ...primary, recurrence: '{"freq":"weekly","interval":1,"count":"10"}' };
+    expect(JSON.parse(splitSeriesAt(text, "2026-09-28").tail).count).toBe(7);
+  });
+
+  it("is the whole series from its first occurrence", () => {
+    expect(effectiveScope("following", primary, "2026-09-07")).toBe("all");
+    expect(effectiveScope("following", primary, "2026-09-14")).toBe("following");
+    expect(effectiveScope("this", primary, "2026-09-07")).toBe("this");
+  });
+});
+
+describe("the form's repeat choices", () => {
+  /** Opened on `rule` and saved with nothing touched. */
+  const untouched = (rule) => ruleFromForm({
+    repeat: repeatChoice(rule), days: rule?.days ?? [], endType: rule?.end_type ?? "never",
+    count: String(rule?.count ?? 10), startDate: "2026-01-05", endDate: rule?.end_date, from: rule,
+  });
+
+  it("gives back the rule it was opened on when nothing is changed", () => {
+    for (const rule of [
+      null,
+      { freq: "daily", interval: 3, end_type: "never" },
+      { freq: "weekly", interval: 1, days: ["mon", "wed"], end_type: "never" },
+      { freq: "weekly", interval: 2, end_type: "count", count: 6 },
+      { freq: "weekly", interval: 2, days: ["tue", "thu"], end_type: "never" },
+      { freq: "monthly", interval: 6, end_type: "date", end_date: "2027-01-01" },
+    ]) expect(untouched(rule)).toEqual(rule);
+  });
+
+  it("starts afresh when another choice is made", () => {
+    const from = { freq: "weekly", interval: 2, days: ["tue"], end_type: "never" };
+    expect(ruleFromForm({ repeat: "weekly", days: ["tue"], endType: "never", from })).toEqual({ freq: "weekly", interval: 1, days: ["tue"], end_type: "never" });
+    expect(ruleFromForm({ repeat: "weekdays", endType: "never", from }).days).toHaveLength(5);
+    expect(ruleFromForm({ repeat: "none", from })).toBe(null);
+  });
+});
+
+describe("a series' dates", () => {
+  it("are the same whichever range asks, and stay on the day of the month", () => {
+    for (const [start, want] of [
+      ["2026-01-31", ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31"]],
+      ["2026-01-29", ["2026-01-29", "2026-02-28", "2026-03-29", "2026-04-29", "2026-05-29"]],
+    ]) {
+      const s = seriesDates(start, { freq: "monthly" });
+      expect(s.between("2026-01-01", "2026-05-31")).toEqual(want);
+      for (const day of want) {
+        expect(s.has(day), day).toBe(true);
+        expect(s.between(day, day), day).toEqual([day]);
+      }
+    }
+    expect(seriesDates("2024-02-29", { freq: "yearly" }).between("2024-01-01", "2028-12-31"))
+      .toEqual(["2024-02-29", "2025-02-28", "2026-02-28", "2027-02-28", "2028-02-29"]);
+  });
+
+  it("does not take text that only begins with a date for one", () => {
+    const s = seriesDates("2026-09-07", { freq: "weekly" });
+    expect([s.has("2026-09-14"), s.has("2026-09-14-1"), s.has("2026-09-15"), s.has(""), s.has(null)]).toEqual([true, false, false, false, false]);
+  });
+
+  it("finds what is still running, past the end of the series too", () => {
+    const none = () => false;
+    const s = seriesDates("2026-09-07", { freq: "weekly", end_date: "2026-09-14" });
+    expect(s.touching("2026-09-16", "2026-09-30", 2, none)).toEqual(["2026-09-14"]);
+    expect(s.touching("2026-09-17", "2026-09-30", 2, none)).toEqual([]);
+    expect(seriesDates("2026-09-07", { freq: "daily", count: 3 }).touching("2026-09-10", "2026-09-10", 1, none)).toEqual(["2026-09-09"]);
+  });
+});
+
+describe("the event form's rules", () => {
+  it("never leave a series with no occurrence", () => {
+    expect(ruleFromForm({ repeat: "daily", endType: "date", startDate: "2026-09-14", endDate: "2026-09-01" }).end_date).toBe("2026-09-14");
+    expect(ruleFromForm({ repeat: "daily", endType: "date", startDate: "2026-09-14", endDate: "" }).end_date).toBe("2026-09-14");
+    expect(ruleFromForm({ repeat: "daily", endType: "count", count: "-1" }).count).toBe(1);
+  });
+
+  it("start on a day that was chosen", () => {
+    expect(firstChosenDay("2026-12-21", { freq: "weekly", days: ["tue"] })).toBe("2026-12-22");
+    expect(firstChosenDay("2026-12-26", { freq: "weekly", days: ["mon", "fri"] })).toBe("2026-12-28");
+    expect(firstChosenDay("2026-12-21", { freq: "weekly" })).toBe("2026-12-21");
+    expect(firstChosenDay("2026-12-21", { freq: "monthly", days: ["tue"] })).toBe("2026-12-21");
+    expect(firstChosenDay("2026-12-21", null)).toBe("2026-12-21");
+  });
+
+  it("read the limit of a rule that does not name it", () => {
+    expect(parseRule('{"freq":"weekly","count":10}').end_type).toBe("count");
+    expect(parseRule('{"freq":"weekly","end_date":"2026-12-31"}').end_type).toBe("date");
+    expect(parseRule('{"freq":"weekly"}').end_type).toBe("never");
+    for (const bad of ["", null, "x", "null", "[]", "3"]) expect(parseRule(bad)).toBe(null);
+  });
+});
+
+describe("attendeeIds", () => {
+  it("is empty for anything that is not a list of ids", () => {
+    expect(attendeeIds({ attendee_ids: '["a",3,null,"b"]' })).toEqual(["a", "b"]);
+    for (const attendee_ids of [null, "", "x", "{}", "7"]) expect(attendeeIds({ attendee_ids })).toEqual([]);
+  });
+});
+
+describe("a series on the last days of the month", () => {
+  const list = (start, rule, to = "2026-06-30") => seriesDates(start, rule).between("2020-01-01", to);
+  const form = (o) => ruleFromForm({ repeat: "monthly", endType: "never", ...o });
+
+  it("is back on its day after a split at a short month", () => {
+    const rule = form({ startDate: "2026-01-31", openedOn: "" });
+    const primary = { id: "s", start_date: "2026-01-31", end_date: "2026-01-31", recurrence: JSON.stringify(rule) };
+    const t = editTargetFor({ primary, override: null, scope: "following", occDate: "2026-02-28" });
+    // The form, opened on the rest and saved with only the title changed.
+    const saved = form({ startDate: t.start_date, openedOn: t.start_date, from: parseRule(t.recurrence) });
+    const head = parseRule(splitSeriesAt(primary, "2026-02-28").head);
+    expect([...list("2026-01-31", head), ...list("2026-02-28", saved)]).toEqual(list("2026-01-31", rule));
+    expect(list("2026-02-28", saved)).toEqual(["2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31", "2026-06-30"]);
+  });
+
+  it("takes the day of a new start chosen in the form", () => {
+    const from = { freq: "monthly", interval: 1, end_type: "never", month_day: 31 };
+    expect(form({ startDate: "2026-03-28", openedOn: "2026-02-28", from })).not.toHaveProperty("month_day");
+    expect(list("2026-04-15", from)).toEqual(["2026-04-15", "2026-05-15", "2026-06-15"]);
+    const weekly = { id: "s", start_date: "2026-01-31", end_date: "2026-01-31", recurrence: '{"freq":"weekly"}' };
+    expect(JSON.parse(splitSeriesAt(weekly, "2026-02-28").tail)).not.toHaveProperty("month_day");
+  });
+
+  it("keeps edits and cancellations saved when a short month ran over into the next", () => {
+    const series = { id: "s", start_date: "2026-01-31", end_date: "2026-01-31", recurrence: '{"freq":"monthly"}' };
+    const ex = (day, o) => ({ id: day, recurring_event_id: "s", original_date: day, start_date: day, end_date: day, updated_at: "1", ...o });
+    const rows = [series, ex("2026-03-03", { start_date: "2026-03-10", end_date: "2026-03-10" }), ex("2026-05-01", { is_cancelled: 1 })];
+    expect(expandEvents(rows, "2026-02-01", "2026-06-30").map((e) => [e.start_date, e._occDate]).sort())
+      .toEqual([["2026-03-10", "2026-02-28"], ["2026-03-31", "2026-03-31"], ["2026-05-31", "2026-05-31"], ["2026-06-30", "2026-06-30"]]);
+    expect(exceptionsBySeries(rows).get("s").get("2026-04-30").id).toBe("2026-05-01");
+    // Split on that date, the row saved for it goes, under either date.
+    expect(moveExceptions(series, "n", "2026-04-30")[0].params).toEqual(["s", "2026-04-30", "2026-05-01", "2026-05-02", "2026-05-03"]);
+    expect(moveExceptions({ ...series, start_date: "2026-01-15" }, "n", "2026-04-15")[0].params).toEqual(["s", "2026-04-15"]);
+  });
+});
+
+describe("an occurrence still running behind cancelled ones", () => {
+  it("is drawn, and clashes", () => {
+    const camp = { id: "s", start_date: "2026-09-01", end_date: "2026-09-20", all_day: 1, attendee_ids: '["mia"]', recurrence: '{"freq":"daily"}' };
+    const gone = Array.from({ length: 12 }, (_, i) => {
+      const day = addDayStr("2026-09-02", i);
+      return { id: day, recurring_event_id: "s", original_date: day, start_date: day, end_date: day, is_cancelled: 1, updated_at: "1" };
+    });
+    const on = expandEvents([camp, ...gone], "2026-09-13", "2026-09-13");
+    expect(on.map((e) => e.start_date)).toEqual(["2026-09-01"]);
+    const lunch = { start_date: "2026-09-13", end_date: "2026-09-13", start_time: "12:00", end_time: "13:00" };
+    expect(findMemberConflicts(lunch, ["mia"], on)).toHaveLength(1);
   });
 });

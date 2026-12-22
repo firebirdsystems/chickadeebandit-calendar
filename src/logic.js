@@ -214,36 +214,92 @@ export function describeRecurrence(rule) {
   return "";
 }
 
+/** Which of the form's "Repeats" choices a rule opens on. */
+export function repeatChoice(rule) {
+  if (!rule) return "none";
+  return rule.freq === "weekly" && rule.interval === 2 ? "biweekly" : rule.freq;
+}
+
+/**
+ * The rule an event form says, or null. `from` is the rule it was opened on:
+ * the form offers only some of what a rule can hold, so while its choice is
+ * left alone the interval and days it cannot show are kept.
+ *
+ * `openedOn` is the start the form opened with. While that and the choice are
+ * left alone, so is the `month_day` of a series split at a short month.
+ */
+export function ruleFromForm({ repeat, days = [], endType, count, startDate, endDate, from = null, openedOn = null }) {
+  if (repeat === "none") return null;
+  const rule = { freq: repeat, interval: 1 };
+  if (repeat === "weekdays") Object.assign(rule, { freq: "weekly", days: ["mon", "tue", "wed", "thu", "fri"] });
+  if (repeat === "biweekly") Object.assign(rule, { freq: "weekly", interval: 2 });
+  if (from && repeatChoice(from) === repeat) {
+    rule.interval = from.interval ?? 1;
+    // One day says no more than the start does, and would hold the start to it.
+    if (from.days?.length > 1) rule.days = from.days;
+    if (from.month_day && startDate === openedOn) rule.month_day = from.month_day;
+  }
+  // The only choice that shows the day buttons.
+  if (repeat === "weekly") {
+    delete rule.days;
+    if (days.length) rule.days = days;
+  }
+  rule.end_type = endType;
+  // A limit that leaves nothing would make an event no view ever draws.
+  if (endType === "count") rule.count = Math.max(1, parseInt(count, 10) || 10);
+  if (endType === "date") rule.end_date = endDate > startDate ? endDate : startDate;
+  return rule;
+}
+
+/**
+ * The first day from `startDate` that a weekly rule's chosen days include: a
+ * series "on Tue" starts on a Tuesday, not on whatever day the form was opened.
+ */
+export function firstChosenDay(startDate, rule) {
+  if (rule?.freq !== "weekly" || !rule.days?.length) return startDate;
+  for (let i = 0; i < 7; i++) {
+    const day = addDayStr(startDate, i);
+    if (rule.days.includes(DAY_NAMES[parseLD(day).getDay()])) return day;
+  }
+  return startDate;
+}
+
 // ── Members & conflicts ───────────────────────────────────────────────────────
 
 /** Every member attached to an event: organizer plus attendees. */
 export function memberIdsOf(ev) {
-  const ids = new Set();
+  const ids = new Set(attendeeIds(ev));
   if (ev.organizer_id) ids.add(ev.organizer_id);
-  try {
-    for (const id of JSON.parse(ev.attendee_ids || "[]")) if (id) ids.add(id);
-  } catch { /* malformed attendee_ids — organizer only */ }
   return ids;
 }
 
+/** The stored attendee list; empty when what is stored is not one. */
+export function attendeeIds(ev) {
+  try {
+    const ids = JSON.parse(ev.attendee_ids || "[]");
+    return Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id) : [];
+  } catch { return []; }
+}
+
 /**
- * Whether two events occupy overlapping time. All-day events block their
- * whole date range; timed events on the same single day compare minute
- * intervals (missing end = 1 hour); timed multi-day events that share dates
- * count as overlapping.
+ * Whether two events occupy overlapping time. All-day events block every day
+ * they cover; timed ones run from their start to their end, over midnight if
+ * they do (a missing end is an hour, or the end of the last day).
  */
 export function eventsOverlap(a, b) {
-  const aEnd = a.end_date || a.start_date, bEnd = b.end_date || b.start_date;
-  if (a.start_date > bEnd || b.start_date > aEnd) return false;
-  const aAllDay = !!a.all_day || !a.start_time;
-  const bAllDay = !!b.all_day || !b.start_time;
-  if (aAllDay || bAllDay) return true;
-  if (a.start_date === aEnd && b.start_date === bEnd) {
-    const aS = timeToMins(a.start_time), aE = a.end_time ? timeToMins(a.end_time) : aS + 60;
-    const bS = timeToMins(b.start_time), bE = b.end_time ? timeToMins(b.end_time) : bS + 60;
-    return aS < bE && bS < aE;
-  }
-  return true;
+  const span = (ev) => {
+    const first = daysBetween("2000-01-01", ev.start_date) * DAY_MINS;
+    const last = ev.end_date ? daysBetween("2000-01-01", ev.end_date) * DAY_MINS : first;
+    if (ev.all_day || !ev.start_time) return [first, last + DAY_MINS];
+    const start = first + timeToMins(ev.start_time);
+    if (ev.end_time) {
+      const end = last + timeToMins(ev.end_time);
+      return [start, end < start ? start + DEFAULT_DURATION_MINS : end];   // stored to end before it starts
+    }
+    return [start, last > first ? last + DAY_MINS : start + DEFAULT_DURATION_MINS];
+  };
+  const [aStart, aEnd] = span(a), [bStart, bEnd] = span(b);
+  return aStart < bEnd && bStart < aEnd;
 }
 
 /**
@@ -262,29 +318,6 @@ export function findMemberConflicts(candidate, memberIds, events, excludeIds = n
     if (hits.length) conflicts.push({ event: ev, memberIds: hits });
   }
   return conflicts;
-}
-
-export function advanceCursor(d, rule) {
-  const next = new Date(d);
-  const { freq, interval: iv = 1, days } = rule;
-  if (freq === "daily") {
-    next.setDate(next.getDate() + iv);
-  } else if (freq === "weekly") {
-    if (days?.length > 1) {
-      const sel = days.map(x => DAY_NAMES.indexOf(x)).filter(x => x >= 0).sort((a, b) => a - b);
-      const cur = next.getDay();
-      const nxt = sel.find(x => x > cur);
-      if (nxt != null) next.setDate(next.getDate() + (nxt - cur));
-      else next.setDate(next.getDate() + (7 * iv - cur + sel[0]));
-    } else {
-      next.setDate(next.getDate() + 7 * iv);
-    }
-  } else if (freq === "monthly") {
-    next.setMonth(next.getMonth() + iv);
-  } else if (freq === "yearly") {
-    next.setFullYear(next.getFullYear() + iv);
-  }
-  return next;
 }
 
 /**
@@ -595,7 +628,7 @@ export function isSeriesOccurrence(ev) {
  */
 export function seriesConflictCandidate({ scope, wholeSeries, ev, primary, patch, occDate }) {
   if (scope === "following" && !wholeSeries) {
-    return { ...primary, ...patch, start_date: occDate, end_date: occDate };
+    return { ...primary, ...patch, start_date: occDate, end_date: addDayStr(occDate, seriesDays(primary)) };
   }
   return { ...ev, ...patch };
 }
@@ -618,24 +651,101 @@ export function isSeriesException(ev) {
 }
 
 /**
- * The exception that applies to each occurrence: series id -> original date ->
+ * The exception that applies to each occurrence: series id -> the occurrence's
+ * date (`occurrenceOf`; its own `original_date` where it stands for none) ->
  * row. Two members can each have written one for the same date; the one that
  * applies is the later-edited, then the greater id, never the one that happens
  * to be listed first or last. The hub's calendar feed and external calendar
- * sync choose by the same rule (`supersedesException` in its
+ * sync choose by the same rule (`exceptionsBySeries` in its
  * calendar-feed.ts), so change both or neither.
  */
 export function exceptionsBySeries(rows) {
   const rank = (ev) => String(ev.updated_at) + String(ev.id);
+  const series = new Map();
+  for (const ev of rows) {
+    const rule = ev.recurring_event_id || !isDateStr(ev.start_date) ? null : parseRule(ev.recurrence);
+    if (rule) series.set(ev.id, seriesDates(ev.start_date, rule));
+  }
   const bySeries = new Map();
   for (const ev of rows) {
     if (!ev.recurring_event_id || !ev.original_date) continue;
     let byDate = bySeries.get(ev.recurring_event_id);
     if (!byDate) bySeries.set(ev.recurring_event_id, byDate = new Map());
-    const held = byDate.get(ev.original_date);
-    if (!held || rank(ev) > rank(held)) byDate.set(ev.original_date, ev);
+    const date = series.get(ev.recurring_event_id)?.occurrenceOf(ev.original_date) ?? ev.original_date;
+    const held = byDate.get(date);
+    if (!held || rank(ev) > rank(held)) byDate.set(date, ev);
   }
   return bySeries;
+}
+
+/**
+ * A stored rule, or null when there is none or it is not one. The one way in:
+ * the text can be any member's, so days it does not know are dropped here, and
+ * `end_type`, which only this app's form writes, is filled in from the limit
+ * the rule has.
+ */
+export function parseRule(recurrence) {
+  let rule;
+  try { rule = JSON.parse(recurrence || "null"); } catch { return null; }
+  if (!rule || typeof rule !== "object" || Array.isArray(rule)) return null;
+  const known = { ...rule };
+  if (Array.isArray(rule.days)) known.days = rule.days.filter((d) => DAY_NAMES.includes(d));
+  else delete known.days;
+  if (typeof rule.count === "string" && Number.isFinite(Number(rule.count))) known.count = Number(rule.count);
+  known.end_type ??= rule.count != null ? "count" : isDateStr(rule.end_date) ? "date" : "never";
+  return known;
+}
+
+/**
+ * Every event that touches [rangeStart, rangeEnd], ONCE each, whichever day it
+ * starts on: one-off rows, the occurrences each series' rule makes, and the
+ * exceptions that replace some of them. The one answer to "what is on these
+ * days" — the views spread it over the days (`spreadAcrossDays`), the clash
+ * check reads it as it is.
+ *
+ * An exception takes its occurrence away from `original_date` and is placed by
+ * its OWN dates, which can be in a range its occurrence was never in. One whose
+ * date the rule no longer makes stands for nothing and is left out.
+ *
+ * The hub's feed and Today carry a port (`expandAppEvents` in its
+ * calendar-feed.ts): keep the two in step.
+ */
+export function expandEvents(rows, rangeStart, rangeEnd) {
+  const out = [];
+  // Under its own dates, or not at all: a row without a date is on no day, and
+  // one stored to end before it starts is on the day it starts.
+  const place = (ev, more) => {
+    if (!isDateStr(ev.start_date)) return;
+    const end_date = addDayStr(ev.start_date, seriesDays(ev));
+    if (ev.start_date <= rangeEnd && end_date >= rangeStart) out.push({ ...ev, end_date, _date: ev.start_date, ...more });
+  };
+  const exceptions = exceptionsBySeries(rows);
+  for (const ev of rows) {
+    // Cancelled: removed by a rule or an assistant.
+    if (ev.recurring_event_id || ev.is_cancelled) continue;
+    if (!ev.recurrence) {
+      place(ev);
+      continue;
+    }
+    const rule = parseRule(ev.recurrence);
+    if (!rule || !isDateStr(ev.start_date)) continue;
+    const series = seriesDates(ev.start_date, rule);
+    const byDate = exceptions.get(ev.id) ?? new Map();
+    const days = seriesDays(ev);
+    // An occurrence that began before the range can still reach into it.
+    for (const occ of series.touching(rangeStart, rangeEnd, days, (day) => byDate.has(day), 10000)) {
+      out.push({ ...ev, start_date: occ, end_date: addDayStr(occ, days), _date: occ, _virtual: true, _primaryId: ev.id, _occDate: occ });
+    }
+    for (const [occ, ex] of byDate) {
+      if (!ex.is_cancelled && series.has(occ)) place(ex, { _primaryId: ev.id, _occDate: occ });
+    }
+  }
+  return out;
+}
+
+/** How many days past its first an event, or each one of a series, runs. */
+function seriesDays(ev) {
+  return isDateStr(ev.end_date) ? Math.max(0, daysBetween(ev.start_date, ev.end_date)) : 0;
 }
 
 /**
@@ -693,6 +803,26 @@ export function splitRecurrence(rule, occDate, precedingCount = 0) {
     tail.count = Math.max(1, rule.count - precedingCount);
   }
   return { head, tail };
+}
+
+/** `splitRecurrence` for a stored series: the rules of its two halves, as JSON. */
+export function splitSeriesAt(primary, occDate) {
+  const rule = parseRule(primary.recurrence) ?? {};
+  const before = occurrencesInRange(primary.start_date, rule, primary.start_date, addDayStr(occDate, -1)).length;
+  const { head, tail } = splitRecurrence(rule, occDate, before);
+  // Split at 28 February, a series on the 31st stays on it.
+  const day = monthDayOf(primary.start_date, rule);
+  if (day > 28 && (rule.freq === "monthly" || rule.freq === "yearly")) tail.month_day = day;
+  return { head: JSON.stringify(head), tail: JSON.stringify(tail) };
+}
+
+/**
+ * The scope a choice comes to. "This and following" from the FIRST occurrence
+ * is every occurrence: split there, the original would be left as a series that
+ * ends before it starts, drawn nowhere and impossible to delete.
+ */
+export function effectiveScope(scope, primary, occDate) {
+  return scope === "following" && occDate === primary.start_date ? "all" : scope;
 }
 
 /**
@@ -961,6 +1091,25 @@ export function insertSeries({ id, primary, actor, now, values }) {
 }
 
 /**
+ * Hands a split series' later exceptions to its new half, so a cancelled date
+ * stays cancelled and one edited on its own keeps its edit. The one on the
+ * split date itself goes: that occurrence is what the member has just changed.
+ * Either may match nothing, which is the ordinary case. One for the split date
+ * can be stored up to three days after it, when it is that late in a month
+ * (`occurrenceOf`).
+ */
+export function moveExceptions(primary, newId, occDate) {
+  const rule = parseRule(primary.recurrence);
+  const series = rule && seriesDates(primary.start_date, rule);
+  const dates = [0, 1, 2, 3].map((n) => addDayStr(occDate, n)).filter((day) => day === occDate || series?.occurrenceOf(day) === occDate);
+  return [
+    { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=? AND original_date IN (${dates.map(() => "?").join(",")})`, params: [primary.id, ...dates] },
+    { sql: `UPDATE app_calendar__events SET recurring_event_id=? WHERE recurring_event_id=? AND original_date>?`,
+      params: [newId, primary.id, occDate], requireChanges: false },
+  ];
+}
+
+/**
  * The row an edit form should be built from.
  *
  * "This event" on a date that already has an override must open THAT row: its
@@ -974,14 +1123,18 @@ export function insertSeries({ id, primary, actor, now, values }) {
  * supplies the override it FOUND, so there is no row-shape test left to get
  * wrong, and the choice is assertable without a browser.
  *
- * With no override, a scoped edit still opens on the occurrence's own date
+ * With no override, a scoped edit still opens on the occurrence's own dates
  * rather than the series' start, so the form describes the date the member
- * clicked.
+ * clicked, over as many days as it covers. "This and following" carries the
+ * rule the new series will have: ten lessons split at the fourth are seven.
  */
 export function editTargetFor({ primary, override, scope, occDate }) {
   if (scope === "this" && override) return override;
   if (scope === "all") return primary;
-  return { ...primary, start_date: occDate, end_date: occDate };
+  const occurrence = { ...primary, start_date: occDate, end_date: addDayStr(occDate, seriesDays(primary)) };
+  // One date does not repeat: with the series' rule still on it, the form would
+  // move a new date on to the next day that rule allows.
+  return { ...occurrence, recurrence: scope === "following" ? splitSeriesAt(primary, occDate).tail : null };
 }
 
 /**
@@ -1003,58 +1156,175 @@ export function dropIsStale(drop, primary, ev) {
       || ev?.updated_at !== drop?.ev?.updated_at;
 }
 
-// `count` belongs to the SERIES — "ten lessons" is the first ten, not ten in
-// whatever range is on screen. A counted rule therefore counts every
-// occurrence from its start, the ones the skip-ahead jumps over included, and
-// keeps those in range. Applied to the occurrences emitted instead, every month drawn after
-// the series began handed out the whole count again.
-// The hub's ICS feed carries a port of this function (calendar-feed.ts in the
-// hub repo): keep the two in step.
+/** Occurrences that began before a range and are still running in it, at most:
+ *  a daily event a year long is not 365 events on every day. */
+const MAX_RUNNING_OCCURRENCES = 7;
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+export const isDateStr = (s) => typeof s === "string" && DATE_RE.test(s);
+
+/**
+ * The dates of a series, each worked out from its START: the k-th is `k` steps
+ * from it, never one step from the last. A date is then the same whichever
+ * range asks for it, and a month too short for the day (the 31st, 29 February)
+ * takes its last day without moving the ones after it. `month_day` is that day
+ * where the start cannot say it: a series split at 28 February is still on the
+ * 31st.
+ *
+ * `count` belongs to the SERIES: "ten lessons" is the first ten, not ten in
+ * whatever range is asked for. A weekly rule on several days is the start, the
+ * chosen days after it in its own Sunday-to-Saturday week, then every chosen
+ * day of every `interval`-th week after that.
+ *
+ * `rule` is stored text any member could have written. A step it cannot take
+ * (an unknown `freq`, an interval that is not a whole number) makes an event
+ * that does not repeat; an end or a count that is not one is no limit.
+ *
+ * The same function is in the hub (packages/hub/src/cloudflare/calendar-feed.ts):
+ * change both or neither.
+ */
+/** The day of the month a series is on: its start's, or `month_day` when the
+ *  start is the last day of a month too short for that. */
+function monthDayOf(startDate, rule) {
+  const start = parseLD(startDate);
+  const day = rule.month_day;
+  const held = Number.isInteger(day) && day <= 31
+    && start.getDate() === Math.min(day, daysInMonth(start.getFullYear(), start.getMonth()));
+  return held ? day : start.getDate();
+}
+
+const daysInMonth = (year, month) => new Date(year, month + 1, 0).getDate();
+
+export function seriesDates(startDate, rule) {
+  const start = parseLD(startDate);
+  const interval = rule.interval === undefined ? 1 : rule.interval;
+  const repeats = Number.isInteger(interval) && interval >= 1;
+  const listed = Array.isArray(rule.days) ? rule.days : [];
+  const chosen = [...new Set(listed.map((x) => DAY_NAMES.indexOf(x)).filter((x) => x >= 0))].sort((a, b) => a - b);
+  const several = rule.freq === "weekly" && chosen.length > 1;
+  const restOfWeek = chosen.filter((x) => x > start.getDay());
+  const last = isDateStr(rule.end_date) ? rule.end_date : null;
+  const count = rule.count !== undefined && rule.count !== null && Number.isFinite(Number(rule.count)) ? Number(rule.count) : Infinity;
+  const stepDays = rule.freq === "daily" ? interval : interval * 7;
+  const stepMonths = rule.freq === "monthly" ? interval : rule.freq === "yearly" ? interval * 12 : 0;
+
+  const monthDay = monthDayOf(startDate, rule);
+
+  /** The k-th date, whether or not the series gets that far. */
+  const step = (k) => {
+    let d = start;
+    if (k > 0) {
+      if (!repeats) return null;
+      if (stepMonths) {
+        const month = start.getMonth() + k * stepMonths;
+        d = new Date(start.getFullYear(), month, Math.min(monthDay, daysInMonth(start.getFullYear(), month)));
+      } else if (several) {
+        const later = k - 1 - restOfWeek.length;
+        const day = later < 0 ? restOfWeek[k - 1] : (Math.floor(later / chosen.length) + 1) * stepDays + chosen[later % chosen.length];
+        d = addDaysObj(start, day - start.getDay());
+      } else if (rule.freq === "daily" || rule.freq === "weekly") {
+        d = addDaysObj(start, k * stepDays);
+      } else return null;
+    }
+    const day = toDateStr(d).padStart(10, "0");
+    return isDateStr(day) ? day : null;   // not a date, or past the year 9999
+  };
+  const nth = (k) => {
+    const day = k >= 0 && k < count ? step(k) : null;
+    return day !== null && last !== null && day > last ? null : day;
+  };
+  /** The first k whose date is `day` or later; one past the end if none is. */
+  const indexFrom = (day) => {
+    const to = last !== null && day > last ? addDayStr(last, 1) : day;
+    const days = daysBetween(startDate, to);
+    if (!repeats || !(days > 0)) return days > 0 ? 1 : 0;
+    // Never past the answer, and close enough to walk the rest.
+    const until = parseLD(to);
+    let k = stepMonths
+      ? Math.floor(((until.getFullYear() - start.getFullYear()) * 12 + until.getMonth() - start.getMonth()) / stepMonths) - 1
+      : several
+        ? 1 + restOfWeek.length + (Math.floor((days + start.getDay()) / stepDays) - 2) * chosen.length
+        : Math.floor(days / stepDays) - 1;
+    k = Math.max(0, k);
+    for (let at = step(k); k < count && at !== null && at < to; at = step(k)) k++;
+    return Math.min(k, Math.max(0, count));
+  };
+  /** The dates in [from, to], at most `max`. */
+  const between = (from, to, max = Infinity) => {
+    const out = [];
+    let k = indexFrom(from);
+    for (let day = nth(k); day !== null && day <= to && out.length < max; day = nth(++k)) out.push(day);
+    return out;
+  };
+  const has = (day) => isDateStr(day) && nth(indexFrom(day)) === day;
+  return {
+    between,
+    /** Whether the series has an occurrence on `day`. */
+    has,
+    /**
+     * The occurrence an exception saved for `day` stands for, or null.
+     *
+     * That day, or for a series past the 28th one of the first three of the
+     * next month: until December 2026 a month too short for the day ran over
+     * into the next, and exceptions were saved against 3 March for the 31st of
+     * February. The series has nothing else that early in a month.
+     */
+    occurrenceOf(day) {
+      if (has(day)) return day;
+      if (!stepMonths || !isDateStr(day) || Number(day.slice(8)) > monthDay - 28) return null;
+      const monthEnd = parseLD(addDayStr(day, -Number(day.slice(8))));
+      const meant = toDateStr(new Date(monthEnd.getFullYear(), monthEnd.getMonth(), Math.min(monthDay, monthEnd.getDate())));
+      return has(meant) ? meant : null;
+    },
+    /** `between`, and before them the occurrences `days` long still running at
+     *  `from`, without those `replaced` by an exception: one that is cancelled
+     *  or moved must not take the place of one that is on. */
+    touching(from, to, days, replaced, max = Infinity) {
+      const running = [];
+      for (let k = indexFrom(from) - 1; k >= 0 && running.length < MAX_RUNNING_OCCURRENCES; k--) {
+        const day = nth(k);
+        if (day === null) continue;
+        if (addDayStr(day, days) < from) break;   // and so has every one before it
+        if (!replaced(day)) running.unshift(day);
+      }
+      return running.concat(between(from, to, max).filter((day) => !replaced(day)));
+    },
+  };
+}
+
+/** The dates a rule lands on inside [rangeStart, rangeEnd]. */
 export function occurrencesInRange(startDate, rule, rangeStart, rangeEnd) {
-  const results = [];
-  const rs = parseLD(rangeStart), re = parseLD(rangeEnd);
-  const ruleEnd = rule.end_date ? parseLD(rule.end_date) : null;
-  // A count that is not a number is no count at all.
-  const counted = rule.count != null && Number.isFinite(Number(rule.count));
-  let seen = 0;
-  let cursor = parseLD(startDate);
-  if (cursor < rs) {
-    // Jump most of the way to the range rather than walking there. Each jump
-    // is a whole number of the rule's own steps, so for a counted rule the
-    // occurrences jumped over are that many, and they are counted.
-    const { freq, interval: iv = 1 } = rule;
-    let skipped = 0;
-    if (freq === "daily") { skipped = Math.max(0, Math.floor((rs - cursor) / 86400000 / iv) - 1); cursor = addDaysObj(cursor, skipped * iv); }
-    else if (freq === "weekly" && (!rule.days || rule.days.length <= 1)) { skipped = Math.max(0, Math.floor((rs - cursor) / (86400000 * 7 * iv)) - 1); cursor = addDaysObj(cursor, skipped * 7 * iv); }
-    else if (freq === "weekly" && Array.isArray(rule.days)) {
-      // Several days a week (`advanceCursor`): the start date, the chosen days
-      // after it in its own Sunday-to-Saturday week, then every chosen day of
-      // every `iv`-th week after that. Jump to the first chosen day of a
-      // series week at least one series week short of the window, and charge
-      // the count for everything in between: the start, the rest of its week,
-      // and `n` for each whole series week passed.
-      const sel = [...new Set(rule.days.map((x) => DAY_NAMES.indexOf(x)).filter((x) => x >= 0))].sort((a, b) => a - b);
-      if (sel.length > 0 && Number.isInteger(iv) && iv >= 1) {
-        const startDay = cursor.getDay();
-        const week0 = addDaysObj(cursor, -startDay);
-        const weeks = Math.floor(Math.round((rs.getTime() - week0.getTime()) / 86400000) / 7);
-        const j = Math.floor(weeks / iv) - 1;
-        if (j >= 1) {
-          skipped = 1 + sel.filter((x) => x > startDay).length + (j - 1) * sel.length;
-          cursor = addDaysObj(week0, j * iv * 7 + sel[0]);
-        }
+  return seriesDates(startDate, rule).between(rangeStart, rangeEnd, 10000);
+}
+
+/**
+ * A reader for a table that may outgrow one answer. The hub refuses a read of
+ * more than 5,000 rows or 2 MB (HTTP 413), and a refused read shows nothing at
+ * all. `whole()` asks for everything at once, as the page always has; once that
+ * is refused, `page(afterId, limit)` is asked for the rows in id order, a page
+ * at a time, and from then on. A page that is itself too large is asked for
+ * again at half the size. Paged rows come back in id order: sort them.
+ */
+export function makeRowReader(whole, page, size = 1000) {
+  let fits = true;
+  return async () => {
+    if (fits) {
+      try { return await whole(); } catch (err) {
+        if (err?.status !== 413) throw err;
+        fits = false;
       }
     }
-    else if (freq === "monthly") { const mo = (rs.getFullYear() - cursor.getFullYear()) * 12 + rs.getMonth() - cursor.getMonth(); skipped = Math.max(0, Math.floor(mo / iv) - 1); cursor.setMonth(cursor.getMonth() + skipped * iv); }
-    else if (freq === "yearly") { const yr = rs.getFullYear() - cursor.getFullYear(); skipped = Math.max(0, Math.floor(yr / iv) - 1); cursor.setFullYear(cursor.getFullYear() + skipped * iv); }
-    if (counted && Number.isFinite(skipped)) seen = skipped;
-  }
-  let iter = 0;
-  while (cursor <= re && results.length < 10000 && iter++ < 3000) {
-    if (ruleEnd && cursor > ruleEnd) break;
-    if (counted && seen++ >= Number(rule.count)) break;
-    if (cursor >= rs) results.push(toDateStr(cursor));
-    cursor = advanceCursor(cursor, rule);
-  }
-  return results;
+    const rows = [];
+    for (let after = ""; ;) {
+      let got;
+      try { got = await page(after, size); } catch (err) {
+        if (err?.status !== 413 || size <= 1) throw err;
+        size = Math.floor(size / 2);
+        continue;
+      }
+      rows.push(...got);
+      if (got.length < size) return rows;
+      after = got[got.length - 1].id;
+    }
+  };
 }

@@ -267,7 +267,7 @@
     }
     .tg-drag-error {
       position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px;
-      z-index: 60; max-width: 90vw;
+      z-index: 110; max-width: 90vw;   /* over an open form (100) */
       background: #7f1d1d; color: white; font-size: .8rem;
       padding: 8px 14px; border-radius: var(--radius);
       box-shadow: 0 4px 14px rgba(0,0,0,.3);
@@ -489,16 +489,16 @@ import {
   p2, toDateStr, parseLD, addDaysObj, addDayStr, todayStr, daysBetween, getWeekStart,
   timeToMins, fmtTime, fmtDate, fmtDateShort,
   normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays,
-  describeRecurrence, occurrencesInRange,
-  memberIdsOf, findMemberConflicts, searchableFields,
+  describeRecurrence, expandEvents, occurrencesInRange, parseRule, repeatChoice, ruleFromForm, firstChosenDay, isDateStr,
+  memberIdsOf, attendeeIds, findMemberConflicts, searchableFields,
   eventSpanMins, drawnSpanMins, applyMove, applyResize, isDraggableEvent,
   applyMoveAcrossDays, pickColumnDate, autoScrollVelocity,
   isNoopDragPatch, dragChangesDate,
-  isSeriesOccurrence, isSeriesException, dragMayChangeDay, splitRecurrence,
+  isSeriesOccurrence, isSeriesException, dragMayChangeDay, splitSeriesAt, effectiveScope,
   seriesConflictCandidate,
-  updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
+  updateEvent, claimSeries, insertOverride, insertSeries, moveExceptions, editTargetFor, dropIsStale,
   createPendingDrags,
-  exceptionsBySeries,
+  exceptionsBySeries, makeRowReader,
 } from "./logic.js";
 
 const CONTEXT = window.__CONTEXT_URL ?? "";
@@ -586,9 +586,14 @@ const HOUR_H = 56; // px per hour in time grid
 
 
 // ─── DB ───────────────────────────────────────────────────────────────────
+// Writes this page has had answered. A load notes the count when it starts and
+// starts over if it moved: its rows were read before that write, and putting
+// them on screen would undo it there.
+let writes = 0;
 async function db(sql, params = []) {
   if (!DB) return { rows: [] };
   const res = await fetch(DB, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sql, params }) });
+  if (!/^\s*SELECT/i.test(sql)) writes++;
   const json = await res.json().catch(() => null);
   // The hub reports a refused write as a JSON body with an `error` key
   // (403 row policy, 400 bad statement, 507 over quota). fetch() does not
@@ -624,6 +629,7 @@ function dbError(res, json) {
 async function dbBatch(statements) {
   if (!DB || statements.length === 0) return { results: [] };
   const res = await fetch(DB, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ statements }) });
+  writes++;
   const json = await res.json().catch(() => null);
   if (!res.ok || !json || typeof json !== "object" || json.error) throw dbError(res, json);
   return json;
@@ -647,20 +653,75 @@ function withPendingDrags(rows, exceptId) {
 }
 
 /**
+ * How far back the page holds one-off events: null while everything fits in
+ * one read, else the first day held, and "" once everything has been read a
+ * page at a time. A calendar too big for one read opens on the last 400 days
+ * and what is ahead (series and their exceptions always, whatever their age);
+ * going back past that reads the rest (`loadOlderEvents`).
+ */
+const HELD_DAYS = 400;
+let heldFrom = null;
+const readLocalRows = makeRowReader(
+  // Byte-identical to manifest.preload.events, or the preload stops matching
+  // and the app pays a round-trip on first render.
+  async () => (await db(`SELECT * FROM app_calendar__events WHERE source = 'local' ORDER BY start_date, start_time`)).rows,
+  // `+source` keeps the index on it out of the plan: with it every page would
+  // read and sort the whole calendar, instead of starting at `id`.
+  async (after, limit) => {
+    heldFrom ??= addDayStr(hubToday(), -HELD_DAYS);
+    return (await db(`SELECT * FROM app_calendar__events WHERE +source = 'local' AND id > ?
+      AND (end_date >= ? OR recurrence IS NOT NULL OR recurring_event_id IS NOT NULL) ORDER BY id LIMIT ?`, [after, heldFrom, limit])).rows;
+  },
+);
+
+let loadingOlder = null;   // the read under way, for whoever has to wait for it
+/** Reads the events before `heldFrom`, and draws again. Started by drawing days before it. */
+function loadOlderEvents() {
+  if (heldFrom && !loadingOlder) loadingOlder = readOlderEvents();
+  return loadingOlder;
+}
+async function readOlderEvents() {
+  await null;   // so `loadingOlder` is set by the time the notice is drawn
+  // Before the read, and kept if it fails: "Try again" then reads everything,
+  // and a failed read is not started over by every redraw.
+  heldFrom = "";
+  writes++;   // a load already under way may be reading only the held days: start it over
+  renderCrossNotice();
+  try { await loadLocalEvents(); } catch { loadFailed = true; }
+  loadingOlder = null;
+  renderPreservingScroll();
+}
+
+let firstRead = null;   // the page's opening read; settles whether it worked or not
+/**
+ * Resolves once everything that can be on `day` or after it is held: what a
+ * decision about those days has to wait for, because against part of the
+ * calendar a clash reads as none. Throws if it cannot be read. Asked again
+ * after each read: a calendar that loads at last may turn out to hold only the
+ * recent days.
+ */
+async function eventsReady(day) {
+  await firstRead;
+  for (;;) {
+    if (loadingOlder || (heldFrom && day < heldFrom)) await loadOlderEvents();
+    else if (loadFailed) await loadLocalEvents();
+    else return;
+  }
+}
+
+/**
  * @param exceptId  An event whose stored row should win over its pending
  *                  patch — the one being authoritatively re-read after its
  *                  own write turned out not to apply.
  */
 async function loadLocalEvents(exceptId = null) {
   // start_time is plaintext (_time suffix), so SQL already returns within-day
-  // clock order, all-day events first (NULL sorts first). This statement must
-  // stay byte-identical to manifest.preload.events or the preload stops
-  // matching and the app pays a round-trip on first render.
-  //
-  // The sort below still earns its place: remote events are merged into
-  // localEvents afterwards, so the combined list needs re-ordering by the same
-  // rule the SQL applies.
-  const { rows } = await db(`SELECT * FROM app_calendar__events WHERE source = 'local' ORDER BY start_date, start_time`);
+  // clock order, all-day events first (NULL sorts first). The sort below still
+  // earns its place: rows read in pages come in id order, and a restored drag
+  // moves a row.
+  const startedAt = writes;
+  const rows = await readLocalRows();
+  if (writes !== startedAt) return loadLocalEvents(exceptId);
   loadFailed = false;
   // Patched BEFORE the sort: a restored patch changes start_time and, for a
   // cross-day drag, start_date — which is the SQL's first sort key — and
@@ -734,36 +795,17 @@ async function loadSyncedEvents() {
 }
 
 // ─── Recurrence expansion ─────────────────────────────────────────────────
-// `spread`: one entry per day an event covers, which is what a view draws.
-// A caller that wants each event ONCE — the conflict check — turns it off.
-function eventsForRange(rangeStart, rangeEnd, { filtered = true, spread = true } = {}) {
-  const results = [];
-  const exceptions = exceptionsBySeries(localEvents);
-  for (const ev of localEvents) {
-    if (ev.recurring_event_id) continue;
-    if (ev.is_cancelled) continue; // removed by a rule or an assistant
-    if (!ev.recurrence) {
-      if (ev.start_date <= rangeEnd && ev.end_date >= rangeStart)
-        results.push({ ...ev, _date: ev.start_date });
-    } else {
-      const rule = JSON.parse(ev.recurrence);
-      const durDays = daysBetween(ev.start_date, ev.end_date);
-      // An occurrence that began before the range can still reach into it.
-      const occs = occurrencesInRange(ev.start_date, rule, spread && durDays > 0 ? addDayStr(rangeStart, -durDays) : rangeStart, rangeEnd);
-      for (const occ of occs) {
-        const ex = exceptions.get(ev.id)?.get(occ);
-        if (ex?.is_cancelled) continue;
-        if (ex) results.push({ ...ex, _date: ex.start_date, _primaryId: ev.id, _occDate: occ });
-        else results.push({ ...ev, start_date: occ, end_date: addDayStr(occ, durDays), _date: occ, _virtual: true, _primaryId: ev.id, _occDate: occ });
-      }
-    }
-  }
-  for (const ev of syncedEvents) {
-    if (ev.start_date <= rangeEnd && ev.end_date >= rangeStart)
-      results.push({ ...ev, _date: ev.start_date });
-  }
-  const drawn = spread ? spreadAcrossDays(results, rangeStart, rangeEnd) : results;
-  const visible = filtered && memberFilter.size
+/** Every event that touches these days, once each, nobody filtered out. */
+function eventsTouching(rangeStart, rangeEnd) {
+  return expandEvents(localEvents, rangeStart, rangeEnd).concat(syncedEvents
+    .filter(ev => isDateStr(ev.start_date) && ev.start_date <= rangeEnd && ev.end_date >= rangeStart)
+    .map(ev => ({ ...ev, _date: ev.start_date })));
+}
+/** What a view draws: an entry per day an event covers, for the members picked, in order. */
+function eventsForRange(rangeStart, rangeEnd) {
+  if (heldFrom && rangeStart < heldFrom) loadOlderEvents();
+  const drawn = spreadAcrossDays(eventsTouching(rangeStart, rangeEnd), rangeStart, rangeEnd);
+  const visible = memberFilter.size
     ? drawn.filter(ev => { const ids = memberIdsOf(ev); return [...memberFilter].some(id => ids.has(id)); })
     : drawn;
   return visible.sort((a, b) => {
@@ -807,14 +849,15 @@ function _regEv(ev, ds) { _evReg.push({ ev, ds }); return _evReg.length - 1; }
 // The detail modal shows exactly one event; capture its edit/delete target here so
 // the Edit/Delete buttons need not interpolate a DB-controlled id into an inline
 // onclick JS string (an injection vector — ids are attacker-writable via raw SQL).
-let _detailEditId = null, _detailOccDate = null, _detailIsRecurring = false;
+let _detailEditId = null, _detailHideId = null, _detailOccDate = null, _detailIsRecurring = false;
 window._editCurrent   = () => openEditModal(_detailEditId, _detailOccDate);
 window._deleteCurrent = () => confirmDelete(_detailEditId, _detailOccDate, _detailIsRecurring);
 function _showEvByKey(k) {
   const { ev, ds } = _evReg[k];
   showEvent(ev.id, ds, ev._primaryId ?? ev.id, ev._occDate ?? ds);
 }
-function _hideEvByKey(k) { hideEvent(_evReg[k].ev.id); }
+// The id, taken when the detail opened: a redraw behind it refills _evReg.
+function _hideCurrent() { hideEvent(_detailHideId); }
 
 function render() {
   _evReg = [];
@@ -826,13 +869,19 @@ function render() {
   else if (viewMode === "week") renderWeek();
   else if (viewMode === "day")  renderDay();
   else renderAgenda();
+  // Its rows point into _evReg, and may be out of date.
+  if (panelEl) {
+    const { dataset, scrollTop } = panelEl.firstElementChild;
+    openDayPanel(dataset.date);
+    panelEl.firstElementChild.scrollTop = scrollTop;
+  }
 }
 
 function renderCrossNotice() {
   const el = document.getElementById("cross-notice");
   if (!el) return;
-  el.hidden = !crossAppShortfall;
-  el.textContent = crossAppShortfall ? `⚠️ ${crossAppShortfall}` : "";
+  el.hidden = !crossAppShortfall && !loadingOlder;
+  el.textContent = loadingOlder ? "Loading older events…" : crossAppShortfall ? `⚠️ ${crossAppShortfall}` : "";
 }
 
 // ─── Member filter bar ────────────────────────────────────────────────────
@@ -1571,7 +1620,7 @@ async function runDragCommit(ev, patch, entry) {
     // waved through by a drag. findConflictsFor pools by `start_date`, so a
     // cross-day drag is checked against the day it LANDS on, not the one it
     // left — the reason `full` is built before this and not after.
-    const conflicts = findConflictsFor({ ...ev, ...full }, new Set([ev.id]));
+    const conflicts = await findConflictsFor({ ...ev, ...full }, new Set([ev.id]));
     if (conflicts.length) {
       const ok = await hubConfirm("Schedule conflict", {
         description: describeConflicts(conflicts),
@@ -1874,16 +1923,12 @@ async function runSeriesDragCommit(drop, scope) {
       ...localEvents.filter(e => e.recurring_event_id === primaryId).map(e => e.id),
     ]);
     // Decided before the conflict check, because WHICH rows a scope writes is
-    // what the check has to be run against. Splitting at the FIRST occurrence
-    // moves every occurrence there is, which is "all events" — and routing it
-    // there avoids leaving the original row behind as a series whose rule now
-    // ends before it starts: invisible in every view, so impossible to delete.
-    const wholeSeries = scope === "all"
-      || (scope === "following" && occDate === primary.start_date);
+    // what the check has to be run against.
+    const wholeSeries = effectiveScope(scope, primary, occDate) === "all";
     // What the chosen scope will WRITE, which for a split is not the occurrence
     // under the finger — see seriesConflictCandidate.
     const candidate = seriesConflictCandidate({ scope, wholeSeries, ev, primary, patch, occDate });
-    const conflicts = findConflictsFor(candidate, seriesIds);
+    const conflicts = await findConflictsFor(candidate, seriesIds);
     if (conflicts.length) {
       const ok = await hubConfirm("Schedule conflict", {
         description: describeConflicts(conflicts),
@@ -2029,21 +2074,13 @@ async function moveOneOccurrence(primary, ev, occDate, patch, now) {
  * leaves two series overlapping on the same dates, each showing the other's
  * occurrences.
  *
- * Exception rows on or after the split are NOT re-pointed at the new series.
- * They keep `recurring_event_id` on the original primary, whose rule no longer
- * reaches their dates, so the expansion stops drawing them — the same thing
- * the edit form's "following" scope does, and the same thing that makes a
- * split reversible only by editing, not by splitting back.
+ * Exceptions after the split go with the new half (`moveExceptions`), so a
+ * cancelled date does not come back.
  */
 async function moveFollowing(primary, occDate, patch, now) {
-  const rule = JSON.parse(primary.recurrence ?? "{}");
-  // How many occurrences fall before the split. Only the expansion can answer
-  // that, and splitRecurrence needs it to divide a COUNTED rule between the
-  // two halves instead of handing each of them the original total.
-  const preceding = occurrencesInRange(
-    primary.start_date, rule, primary.start_date, addDayStr(occDate, -1),
-  ).length;
-  const { head, tail } = splitRecurrence(rule, occDate, preceding);
+  const { head, tail } = splitSeriesAt(primary, occDate);
+  const newId = crypto.randomUUID();
+  const { start_date, end_date } = editTargetFor({ primary, scope: "following", occDate });
   return guardedBatch([
     // requireChanges, because atomic is not the same as all-or-nothing here: a
     // cap that matches no rows — the series deleted, cancelled, or re-sourced
@@ -2051,15 +2088,16 @@ async function moveFollowing(primary, occDate, patch, now) {
     // below still commits and the member is told the move failed while a brand
     // new series quietly appears beside the one they were looking at.
     updateEvent({ id: primary.id, version: primary.updated_at, now,
-      set: { recurrence: JSON.stringify(head) } }),
+      set: { recurrence: head } }),
     // Same reason as the override INSERT: the tail of a series that is not
     // 'everyone' must not become 'everyone' because someone dragged it.
     insertSeries({
-      id: crypto.randomUUID(), primary, actor: ME?.id ?? null, now,
-      values: { ...primary, start_date: occDate, end_date: occDate,
+      id: newId, primary, actor: ME?.id ?? null, now,
+      values: { ...primary, start_date, end_date,
                 start_time: patch.start_time, end_time: patch.end_time,
-                recurrence: JSON.stringify(tail) },
+                recurrence: tail },
     }),
+    ...moveExceptions(primary, newId, occDate),
   ]);
 }
 
@@ -2094,8 +2132,9 @@ function writeFailed(err) {
 
 // The event form's save failed outright: the form stays open as typed, says so
 // in its own error line, and its button works again.
-function formSaveFailed() {
-  if (!modalEl) { showWriteError("Couldn’t save — try again."); return; }
+function formSaveFailed(form, why = "Couldn’t save — try again.") {
+  // Closed, or another form opened since: that one has nothing to do with this.
+  if (!form || modalEl !== form) { showWriteError(why); return; }
   let box = document.getElementById("form-error");
   if (!box) {
     box = document.createElement("div");
@@ -2105,8 +2144,11 @@ function formSaveFailed() {
     box.setAttribute("role", "alert");
     modalEl.querySelector(".modal-actions")?.before(box);
   }
-  box.textContent = "Couldn’t save — try again.";
-  const btn = modalEl.querySelector(".modal-actions .btn-primary");
+  box.textContent = why;
+  formReady(form);
+}
+function formReady(form) {
+  const btn = form.querySelector(".modal-actions .btn-primary");
   if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label ?? btn.textContent; }
 }
 // The other half: one press at a time, and the label to put back afterwards.
@@ -2114,6 +2156,23 @@ function formSaving() {
   const btn = modalEl?.querySelector(".modal-actions .btn-primary");
   if (btn) { btn.dataset.label = btn.textContent; btn.disabled = true; btn.textContent = "Saving…"; }
   document.getElementById("form-error")?.remove();
+  return modalEl;
+}
+/** Close the form a save was sent from — not another one opened since. */
+function closeForm(form) { if (modalEl === form) closeModal(); }
+
+/** Re-read after a write. False when it failed: the write stands either way. */
+async function reloadEvents() {
+  try { await loadLocalEvents(); return true; } catch (err) { console.error(err); return false; }
+}
+/** The end of a write to one or more dates of a series: re-read, redraw, and say what went wrong. */
+async function finishSeriesWrite(applied, verb) {
+  const refreshed = await reloadEvents();
+  render();
+  if (!applied) showWriteError(refreshed
+    ? `This event could not be ${verb}. It may have been changed or removed — the calendar has been refreshed.`
+    : `This event could not be ${verb}, and the calendar could not be refreshed. Reload to see its current state.`);
+  else if (!refreshed) showWriteError(`The event was ${verb}, but the calendar could not be refreshed. Reload to see it.`);
 }
 
 function renderDay() { renderTimeGrid([toDateStr(pivot)]); }
@@ -2132,8 +2191,8 @@ window.switchToDay = switchToDay;
 // ─── Agenda view ──────────────────────────────────────────────────────────
 function renderAgenda() {
   // Browsing shows the next 60 days. A search widens the window to a year
-  // either side — localEvents holds every event, so the only limit is how far
-  // recurrence is worth expanding.
+  // either side — within what the page holds (HELD_DAYS) or is about to read, so
+  // the only limit is how far recurrence is worth expanding.
   const start = searchQ ? addDayStr(toDateStr(pivot), -365) : toDateStr(pivot);
   const end   = addDayStr(start, searchQ ? 730 : 60);
   const all = eventsForRange(start, end);
@@ -2177,7 +2236,7 @@ function renderAgenda() {
 
 // renderAgenda rewrites #root, so the box has to be refocused after a keystroke.
 function restoreSearchCaret() {
-  if (!searchQ) return;
+  if (!searchQ || modalEl) return;   // a redraw behind an open form leaves its focus alone
   const el = document.getElementById("search");
   if (el) { el.focus(); el.setSelectionRange(searchQ.length, searchQ.length); }
 }
@@ -2185,12 +2244,16 @@ function restoreSearchCaret() {
 document.addEventListener("input", (e) => {
   if (e.target.id !== "search") return;
   searchQ = e.target.value;
+  const caret = e.target.selectionStart;
   renderAgenda();
+  // Where it was, and when the box has just been emptied too.
+  const next = document.getElementById("search");
+  if (next) { next.focus(); next.setSelectionRange(caret, caret); }
 });
 
 // ─── Day panel ────────────────────────────────────────────────────────────
 function openDayPanel(dateStr) {
-  _evReg = [];
+  // Added to _evReg, not a fresh one: the grid behind the panel still uses it.
   closePanels();
   const evs = eventsForRange(dateStr, dateStr);
   const dLabel = parseLD(dateStr).toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric", year:"numeric" });
@@ -2234,14 +2297,15 @@ function closePanels() { panelEl?.remove(); panelEl = null; }
 function showEvent(evId, dateStr, primaryId, occDate) {
   closePanels(); closeModal();
   const primary = localEvents.find(e => e.id === primaryId) ?? syncedEvents.find(e => e.id === evId);
-  const exception = findOverride(primaryId, occDate);
-  const ev = exception ?? localEvents.find(e => e.id === evId) ?? primary;
+  // An occurrence is shown on its own dates, not on those its series began.
+  const ev = primary?.recurrence
+    ? editTargetFor({ primary, override: findOverride(primaryId, occDate), scope: "this", occDate })
+    : localEvents.find(e => e.id === evId) ?? primary;
   if (!ev) return;
-  const _evDetailKey = _regEv(ev, dateStr);
   const isSynced = ev.source === "synced" || ev.source === "cross-app", isRecurring = !!primary?.recurrence;
-  _detailEditId = primary?.id ?? ev.id; _detailOccDate = occDate; _detailIsRecurring = isRecurring;
-  const ruleLabel = isRecurring ? describeRecurrence(JSON.parse(primary.recurrence)) : "";
-  const attendees = JSON.parse(ev.attendee_ids || "[]");
+  _detailEditId = primary?.id ?? ev.id; _detailHideId = ev.id; _detailOccDate = occDate; _detailIsRecurring = isRecurring;
+  const ruleLabel = isRecurring ? describeRecurrence(parseRule(primary.recurrence)) : "";
+  const attendees = attendeeIds(ev);
   const attHtml = attendees.map(id => {
     const m = members.find(x => x.id === id);
     if (!m) return "";
@@ -2260,7 +2324,7 @@ function showEvent(evId, dateStr, primaryId, occDate) {
     </div>
     <div class="ev-detail-row"><div class="ev-detail-icon">${glyph("calendar")}</div><div class="ev-detail-val">${dateRange}${timeStr ? " · " + timeStr : ""}</div></div>
     ${ev.location ? `<div class="ev-detail-row"><div class="ev-detail-icon">${glyph("location")}</div><div class="ev-detail-val">${esc(ev.location)}</div></div>` : ""}
-    ${ruleLabel ? `<div class="ev-detail-row"><div class="ev-detail-icon">${glyph("repeat")}</div><div class="ev-detail-val"><span class="recurrence-badge">${ruleLabel}</span></div></div>` : ""}
+    ${ruleLabel ? `<div class="ev-detail-row"><div class="ev-detail-icon">${glyph("repeat")}</div><div class="ev-detail-val"><span class="recurrence-badge">${esc(ruleLabel)}</span></div></div>` : ""}
     ${attHtml ? `<div class="ev-detail-row"><div class="ev-detail-icon">${glyph("people")}</div><div class="ev-detail-val">${attHtml}</div></div>` : ""}
     ${ev.description ? `<div class="ev-detail-row"><div class="ev-detail-icon">${glyph("note")}</div><div class="ev-detail-val" style="color:var(--muted)">${esc(ev.description)}</div></div>` : ""}
     ${ev.calendar_name ? `<div style="font-size:.75rem;color:var(--muted);margin-top:4px">From: ${esc(ev.calendar_name)}</div>` : ""}
@@ -2269,7 +2333,7 @@ function showEvent(evId, dateStr, primaryId, occDate) {
     <div class="modal-actions">
       ${!isSynced && canWrite ? `<button class="btn btn-ghost" data-testid="event-edit" onclick="closeModal();_editCurrent()">Edit</button>
       <button class="btn btn-danger btn-sm" data-testid="event-delete" onclick="closeModal();_deleteCurrent()">Delete</button>` : ""}
-      ${ev.source === "synced" && canHideSynced ? `<button class="btn btn-ghost btn-sm" data-testid="event-hide" onclick="_hideEvByKey(${_evDetailKey})">Hide</button>` : ""}
+      ${ev.source === "synced" && canHideSynced ? `<button class="btn btn-ghost btn-sm" data-testid="event-hide" onclick="_hideCurrent()">Hide</button>` : ""}
       <button class="btn btn-ghost" data-testid="event-detail-dismiss" onclick="closeModal()">Close</button>
     </div>`, "event-detail");
 }
@@ -2282,22 +2346,28 @@ function buildEventForm(ev, opts = {}) {
       style="background:${c}" onclick="selectColor(this,'${c}')" title="${c}"></button>`
   ).join("");
   const attsHtml = members.map(m => {
-    const sel = (JSON.parse(ev.attendee_ids || "[]")).includes(m.id);
+    const sel = attendeeIds(ev).includes(m.id);
     return `<button type="button" class="attendee-btn${sel ? " selected" : ""}" data-testid="attendee-toggle" data-mid="${m.id}" onclick="toggleAttendee(this)">
       <span class="attendee-av" style="background:${memberColor(m.id, members)}">${initial(m.name)}</span>
       ${esc(m.name)}</button>`;
   }).join("");
-  const rule = ev.recurrence ? JSON.parse(ev.recurrence) : null;
-  const freq = rule?.freq ?? "none";
+  const rule = parseRule(ev.recurrence);
+  // Stand-ins are for what a new event has not got yet. One that is stored
+  // without a time says so, or saving its title would give it one.
+  const timed = ev.id && !ev.all_day;
+  const start = ev.start_date ?? opts.defaultDate ?? todayStr();
+  const freq = repeatChoice(rule);
   const recOpts = [["none","Does not repeat"],["daily","Daily"],["weekdays","Weekdays (Mon–Fri)"],["weekly","Weekly"],["biweekly","Every 2 weeks"],["monthly","Monthly"],["yearly","Yearly"]]
-    .map(([v,l]) => `<option value="${v}" ${freq === v || (v === "weekdays" && freq === "weekly" && rule?.days?.length > 1) ? "selected" : ""}>${l}</option>`).join("");
+    .map(([v,l]) => `<option value="${v}" ${freq === v ? "selected" : ""}>${l}</option>`).join("");
   const selDays = rule?.days ?? [];
   const dayToggles = DAY_NAMES.map((d, i) =>
     `<button type="button" class="day-toggle${selDays.includes(d)?" selected":""}" data-day="${d}" onclick="this.classList.toggle('selected')">${DAYS_ABBR[i]}</button>`
   ).join("");
   const endType = rule?.end_type ?? "never";
   return `
-    <input type="hidden" id="ef-color" value="${ev.color ?? EVENT_COLORS[0]}" />
+    <input type="hidden" id="ef-rule" value="${esc(ev.recurrence ?? "")}" />
+    <input type="hidden" id="ef-attendees" value="${esc(ev.attendee_ids ?? "")}" />
+    <input type="hidden" id="ef-color" value="${esc(ev.color ?? EVENT_COLORS[0])}" />
     <div class="form-row"><label class="form-label">Title</label>
       <input id="ef-title" data-testid="field-title" class="form-input" type="text" value="${esc(ev.title ?? "")}" placeholder="Event title" data-autofocus /></div>
     <div class="form-row toggle-row">
@@ -2306,13 +2376,13 @@ function buildEventForm(ev, opts = {}) {
     </div>
     <div class="form-row"><label class="form-label">Start</label>
       <div class="form-inline">
-        <input id="ef-start-date" data-testid="field-start-date" class="form-input" type="date" value="${ev.start_date ?? opts.defaultDate ?? todayStr()}" />
-        <input id="ef-start-time" data-testid="field-start-time" class="form-input" type="time" value="${ev.start_time ?? "09:00"}" style="${ev.all_day ? "display:none" : ""}" />
+        <input id="ef-start-date" data-testid="field-start-date" class="form-input" type="date" value="${esc(start)}" data-was="${esc(start)}" data-opened="${ev.id ? esc(start) : ""}" onchange="startDateChanged(this)" />
+        <input id="ef-start-time" data-testid="field-start-time" class="form-input" type="time" value="${esc(ev.start_time ?? (timed ? "" : "09:00"))}" style="${ev.all_day ? "display:none" : ""}" />
       </div></div>
     <div class="form-row"><label class="form-label">End</label>
       <div class="form-inline">
-        <input id="ef-end-date" data-testid="field-end-date" class="form-input" type="date" value="${ev.end_date ?? opts.defaultDate ?? todayStr()}" />
-        <input id="ef-end-time" data-testid="field-end-time" class="form-input" type="time" value="${ev.end_time ?? "10:00"}" style="${ev.all_day ? "display:none" : ""}" />
+        <input id="ef-end-date" data-testid="field-end-date" class="form-input" type="date" value="${esc(ev.end_date ?? start)}" />
+        <input id="ef-end-time" data-testid="field-end-time" class="form-input" type="time" value="${esc(ev.end_time ?? (timed ? "" : "10:00"))}" style="${ev.all_day ? "display:none" : ""}" />
       </div></div>
     <div class="form-row"><label class="form-label">Location</label>
       <input id="ef-loc" data-testid="field-location" class="form-input" type="text" value="${esc(ev.location ?? "")}" placeholder="Add location" /></div>
@@ -2320,10 +2390,10 @@ function buildEventForm(ev, opts = {}) {
     ${members.length > 0 ? `<div class="form-row"><label class="form-label">Attendees</label><div class="attendee-grid">${attsHtml}</div></div>` : ""}
     <div class="form-row"><label class="form-label">Description</label>
       <textarea id="ef-desc" data-testid="field-description" class="form-textarea">${esc(ev.description ?? "")}</textarea></div>
-    <div class="rec-section">
+    <div class="rec-section" ${opts.oneDate ? `style="display:none"` : ""}>
       <div class="form-row"><label class="form-label">Repeats</label>
         <select id="ef-freq" data-testid="field-repeat" class="form-select" onchange="toggleRecFields(this.value)">${recOpts}</select></div>
-      <div id="rec-days-row" style="${freq === "weekly" || (rule?.days?.length > 1) ? "" : "display:none"}">
+      <div id="rec-days-row" style="${freq === "weekly" ? "" : "display:none"}">
         <div class="form-row"><label class="form-label">On days</label><div class="days-grid">${dayToggles}</div></div></div>
       <div id="rec-ends-row" style="${freq === "none" ? "display:none" : ""}">
         <div class="form-row"><label class="form-label">Ends</label>
@@ -2334,15 +2404,29 @@ function buildEventForm(ev, opts = {}) {
           </select></div>
         <div id="rec-count-row" style="${endType==="count" ? "" : "display:none"}">
           <div class="form-row"><label class="form-label">Occurrences</label>
-            <input id="ef-count" data-testid="field-repeat-count" class="form-input" type="number" min="2" max="999" value="${rule?.count ?? 10}" style="max-width:120px" /></div></div>
+            <input id="ef-count" data-testid="field-repeat-count" class="form-input" type="number" min="2" max="999" value="${esc(rule?.count ?? 10)}" style="max-width:120px" /></div></div>
         <div id="rec-date-row" style="${endType==="date" ? "" : "display:none"}">
           <div class="form-row"><label class="form-label">End date</label>
-            <input id="ef-end-date-rec" data-testid="field-repeat-end-date" class="form-input" type="date" value="${rule?.end_date ?? addDayStr(todayStr(), 365)}" /></div></div>
+            <input id="ef-end-date-rec" data-testid="field-repeat-end-date" class="form-input" type="date" value="${esc(rule?.end_date ?? addDayStr(todayStr(), 365))}" /></div></div>
       </div>
     </div>`;
 }
 
 window.toggleAllDay = function(cb) { document.querySelectorAll("#ef-start-time, #ef-end-time").forEach(el => el.style.display = cb.checked ? "none" : ""); };
+// The end moves with the start, so an event keeps its length.
+window.startDateChanged = function(input) {
+  if (input.value < "1900") return;   // empty, or a year still being typed
+  const end = document.getElementById("ef-end-date");
+  if (end.value) end.value = addDayStr(end.value, daysBetween(input.dataset.was, input.value));
+  // "Weekly on Tue", moved to a Wednesday, is weekly on Wed.
+  const chosen = [...document.querySelectorAll(".day-toggle.selected")];
+  const weekday = (day) => DAY_NAMES[parseLD(day).getDay()];
+  if (chosen.length === 1 && chosen[0].dataset.day === weekday(input.dataset.was)) {
+    chosen[0].classList.remove("selected");
+    document.querySelector(`.day-toggle[data-day="${weekday(input.value)}"]`).classList.add("selected");
+  }
+  input.dataset.was = input.value;
+};
 window.selectColor  = function(btn, color) { document.getElementById("ef-color").value = color; document.querySelectorAll(".color-swatch").forEach(b => b.classList.remove("selected")); btn.classList.add("selected"); };
 window.toggleAttendee = function(btn) { btn.classList.toggle("selected"); };
 window.toggleRecFields = function(freq) {
@@ -2355,18 +2439,20 @@ window.toggleEndFields = function(type) {
 };
 // ─── Conflict warning ─────────────────────────────────────────────────────
 // First save click with attendee conflicts shows a warning and flips the
-// button to "… anyway"; the second click proceeds. Reset on every modal open.
-let conflictAck = false;
+// button to "… anyway"; the second click proceeds, if it is still for the same
+// times and people (`clashKey`). Reset on every modal open.
+let conflictAck = null;
+const clashKey = (d) => JSON.stringify([d.start_date, d.start_time, d.end_date, d.end_time, d.all_day, d.attendee_ids]);
 /**
  * Attendees double-booked by a proposed change. Detection only — no DOM — so
  * the modal warning and the drag confirmation ask the same question of the
  * same data instead of each deciding for themselves what counts as a clash.
  */
-function findConflictsFor(data, excludeIds = new Set()) {
-  let attendees = [];
-  try { attendees = JSON.parse(data.attendee_ids || "[]"); } catch { /* no attendees */ }
+async function findConflictsFor(data, excludeIds = new Set()) {
+  const attendees = attendeeIds(data);
   if (!attendees.length) return [];
-  const pool = eventsForRange(data.start_date, data.end_date || data.start_date, { filtered: false, spread: false });
+  await eventsReady(data.start_date);   // throws if it cannot be, and the change is then not sent
+  const pool = eventsTouching(data.start_date, data.end_date || data.start_date);
   return findMemberConflicts(data, attendees, pool, excludeIds);
 }
 
@@ -2385,10 +2471,18 @@ function describeConflicts(conflicts) {
   return lines.join("\n");
 }
 
-function warnConflicts(data, excludeIds = new Set()) {
-  if (conflictAck) return false;
-  const conflicts = findConflictsFor(data, excludeIds);
-  if (!conflicts.length) return false;
+/** True when the save is not to go ahead: a warning is showing, or the form is gone. */
+async function warnConflicts(form, data, excludeIds = new Set()) {
+  if (conflictAck === clashKey(data)) return false;
+  const conflicts = await findConflictsFor(data, excludeIds);
+  if (modalEl !== form) return true;   // dismissed while it was checked: nothing was sent, so nothing is
+  if (!conflicts.length) {
+    document.getElementById("conflict-warning")?.remove();
+    const btn = form.querySelector(".modal-actions .btn-primary");
+    if (btn?.dataset.label) btn.dataset.label = btn.dataset.label.replace(/ anyway$/, "");
+    return false;
+  }
+  formReady(form);
   const items = conflicts.slice(0, 4).map(c => `<li>${esc(conflictLine(c))}</li>`).join("");
   const extra = conflicts.length > 4 ? `<li>…and ${conflicts.length - 4} more</li>` : "";
   let box = document.getElementById("conflict-warning");
@@ -2402,7 +2496,7 @@ function warnConflicts(data, excludeIds = new Set()) {
   box.innerHTML = `${glyph("warning")} <strong>Schedule conflict</strong><ul>${items}${extra}</ul>`;
   const btn = modalEl?.querySelector(".modal-actions .btn-primary");
   if (btn && !btn.textContent.endsWith("anyway")) btn.textContent += " anyway";
-  conflictAck = true;
+  conflictAck = clashKey(data);
   return true;
 }
 
@@ -2411,28 +2505,40 @@ function collectFormData() {
   const freq   = document.getElementById("ef-freq").value;
   const endType = document.getElementById("ef-end-type")?.value ?? "never";
   const selDays = [...document.querySelectorAll(".day-toggle.selected")].map(b => b.dataset.day);
-  const attendees = [...document.querySelectorAll(".attendee-btn.selected")].map(b => b.dataset.mid);
-  let recurrence = null;
-  if (freq !== "none") {
-    const rule = { freq: freq === "biweekly" ? "weekly" : freq === "weekdays" ? "weekly" : freq, interval: freq === "biweekly" ? 2 : 1, end_type: endType };
-    if (freq === "weekly" && selDays.length > 0) rule.days = selDays;
-    if (freq === "weekdays") rule.days = ["mon","tue","wed","thu","fri"];
-    if (endType === "count") rule.count = parseInt(document.getElementById("ef-count").value) || 10;
-    if (endType === "date")  rule.end_date = document.getElementById("ef-end-date-rec").value;
-    recurrence = JSON.stringify(rule);
+  // Someone the form had no button for (the member list did not load, say) was
+  // not taken off by whoever saved it.
+  const buttons = [...document.querySelectorAll(".attendee-btn")];
+  const attendees = attendeeIds({ attendee_ids: document.getElementById("ef-attendees").value })
+    .filter(id => !buttons.some(b => b.dataset.mid === id))
+    .concat(buttons.filter(b => b.classList.contains("selected")).map(b => b.dataset.mid));
+  const startInput = document.getElementById("ef-start-date"), endInput = document.getElementById("ef-end-date");
+  const from = parseRule(document.getElementById("ef-rule").value);
+  const rule = ruleFromForm({
+    repeat: freq, days: selDays, endType, startDate: startInput.value,
+    count: document.getElementById("ef-count").value,
+    endDate: document.getElementById("ef-end-date-rec").value,
+    from, openedOn: startInput.dataset.opened,
+  });
+  const daysOf = (r) => String([...(r?.days ?? [])].sort());
+  // Only when the days or the start were chosen here: saving a title moves nothing.
+  if (startInput.value && (startInput.value !== startInput.dataset.opened || daysOf(rule) !== daysOf(from))) {
+    const first = firstChosenDay(startInput.value, rule);
+    if (first !== startInput.value) { startInput.value = first; startDateChanged(startInput); }
+    if (rule?.end_date && rule.end_date < first) rule.end_date = first;
   }
+  const startDate = startInput.value, endDate = endInput.value;
   return {
     title: document.getElementById("ef-title").value.trim(),
     description: document.getElementById("ef-desc").value.trim(),
     location: document.getElementById("ef-loc").value.trim(),
-    start_date: document.getElementById("ef-start-date").value,
+    start_date: startDate,
     start_time: allDay ? null : (document.getElementById("ef-start-time").value || null),
-    end_date: document.getElementById("ef-end-date").value,
+    end_date: endDate < startDate ? startDate : endDate,   // an event that ends before it starts is drawn nowhere
     end_time: allDay ? null : (document.getElementById("ef-end-time").value || null),
     all_day: allDay ? 1 : 0,
     color: document.getElementById("ef-color").value,
     attendee_ids: JSON.stringify(attendees),
-    recurrence,
+    recurrence: rule && JSON.stringify(rule),
   };
 }
 function openCreateModal(defaultDate = null) {
@@ -2443,42 +2549,79 @@ function openCreateModal(defaultDate = null) {
       <button class="btn btn-primary" data-testid="event-create-submit" onclick="submitCreate()">Create Event</button>
     </div>`, "event-create-modal");
 }
+/**
+ * After an insert that failed: this form's event as it is stored anyway, from
+ * this press or an earlier one whose answer was lost, or the insert's own error
+ * thrown again. A row still at a version this form wrote (`versions`) is
+ * brought up to what the form says now. At any other, someone has edited it
+ * since: theirs is kept, and comes back as it is. One removed since stays
+ * removed, and pressing again adds a new event.
+ */
+async function settleCreate(form, data, err) {
+  const { id, versions } = form.newEvent;
+  const stored = (await db("SELECT * FROM app_calendar__events WHERE id = ?", [id])).rows?.[0];
+  if (!stored) throw err;
+  writes++;   // the insert landed uncounted: a load under way may have read without it
+  if (stored.is_cancelled) { form.newEvent = null; throw err; }
+  if (sameContent(stored, data) || !versions.has(stored.updated_at)) return stored;
+  const now = new Date().toISOString();
+  versions.add(now);
+  const stmt = updateEvent({ id, version: stored.updated_at, now, set: data });
+  const { changed } = await db(stmt.sql, stmt.params);
+  if (!changed) throw err;
+  return { ...stored, ...data, updated_at: now };
+}
+const sameContent = (row, data) => Object.keys(data).every(k => (row[k] ?? null) === (data[k] ?? null));
 window.submitCreate = async function() {
   const data = collectFormData();
   if (!data.title) { document.getElementById("ef-title").focus(); return; }
-  if (warnConflicts(data)) return;
-  const id = crypto.randomUUID(), now = new Date().toISOString();
+  if (!data.start_date) { document.getElementById("ef-start-date").focus(); return; }
   // The form stays open until the hub has the event: a save that fails says so
   // in the form and leaves what was typed in place to send again, and nothing
   // is drawn on the calendar for an event the hub never got.
-  formSaving();
+  const form = formSaving();
+  // One id for the form, however often it is sent: when an answer is lost, the
+  // next press finds the event already there instead of adding a second.
+  if (!form.newEvent) {
+    const now = new Date().toISOString();
+    form.newEvent = { id: crypto.randomUUID(), now, versions: new Set([now]) };
+  }
+  const { id, now } = form.newEvent;
+  let row = {
+    id, ...data, source: "local",
+    organizer_id: ME?.id ?? null, created_by: ME?.id ?? null,
+    created_at: now, updated_at: now,
+    recurring_event_id: null, original_date: null, is_cancelled: 0,
+    visibility: "everyone",   // the column's default, which an exception to this event copies
+  };
   try {
+    // Not with itself, if an earlier press landed and has been read since.
+    if (await warnConflicts(form, data, new Set([id]))) return;
     await db(
       `INSERT INTO app_calendar__events (id,title,description,location,start_date,start_time,end_date,end_time,all_day,color,organizer_id,attendee_ids,recurrence,source,created_by,created_at,updated_at)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'local',?,?,?)`,
       [id, data.title, data.description, data.location, data.start_date, data.start_time, data.end_date, data.end_time,
        data.all_day, data.color, ME?.id ?? null, data.attendee_ids, data.recurrence, ME?.id ?? null, now, now]
-    );
-  } catch {
-    formSaveFailed();
+    ).catch(async (err) => { row = await settleCreate(form, data, err); });
+  } catch (err) {
+    console.error(err);
+    formSaveFailed(form);
     return;
   }
-  localEvents.push({
-    id, ...data, source: "local",
-    organizer_id: ME?.id ?? null, created_by: ME?.id ?? null,
-    created_at: now, updated_at: now,
-    recurring_event_id: null, original_date: null, is_cancelled: 0,
-  });
-  closeModal();
+  // Without the row a load may have read while the save was being answered.
+  localEvents = localEvents.filter(e => e.id !== id);
+  localEvents.push(row);
+  closeForm(form);
   render();
+  if (!sameContent(row, data)) showWriteError("This event was already saved, and someone has changed it since. Their version was kept — reopen it to change it.");
   // member_id repeats created_by because the hub's roster attribution reads
   // member_id and nothing else: without it the event is attributed to its
   // subject (the event row id), which is not a member row, so a roster peer
   // never sees a steward's calendar event. Contract CI enforces the pairing.
   await publishEvent("calendar.event_created", id, {
-    title: data.title,
-    start_date: data.start_date,
-    all_day: data.all_day === 1,
+    title: row.title,
+    start_date: row.start_date,
+    all_day: row.all_day === 1,
     created_by: ME?.id ?? "unknown",
     member_id: ME?.id ?? "unknown",
   });
@@ -2507,13 +2650,16 @@ function openDirectEdit(ev, scope, occDate) {
   // custom title, time and attendees for that date were replaced by the
   // series' every time they edited the occurrence twice.
   const override = findOverride(primary.id, occDate);
+  scope = effectiveScope(scope, primary, occDate);
   const editTarget = editTargetFor({ primary, override, scope, occDate });
   openModal(`<div class="modal-header"><h3>Edit Event</h3><button class="btn btn-ghost btn-sm" data-testid="modal-close" onclick="closeModal()" aria-label="Close">${glyph("close")}</button></div>
-    ${buildEventForm(editTarget)}
+    ${buildEventForm(editTarget, { oneDate: scope === "this" })}
     <div class="modal-actions">
       <button class="btn btn-ghost" data-testid="modal-cancel" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" data-testid="event-edit-submit" onclick="submitEdit('${primary.id}','${scope}','${occDate}','${primary.updated_at ?? ""}','${override?.updated_at ?? ""}')">Save</button>
+      <button class="btn btn-primary" data-testid="event-edit-submit" onclick="submitEdit()">Save</button>
     </div>`, "event-edit-modal");
+  // On the form, not in the markup: ids and versions are stored text.
+  modalEl.edit = { primaryId: primary.id, scope, occDate, parentVersion: primary.updated_at ?? "", overrideVersion: override?.updated_at ?? "" };
 }
 // Two versions, both read when the form OPENED and neither re-read here.
 //
@@ -2533,24 +2679,32 @@ function openDirectEdit(ev, scope, occDate) {
 //
 // Empty when the row had no version yet; the guards treat that as "cannot
 // claim" rather than as a wildcard.
-window.submitEdit = async function(primaryId, scope, occDate, parentVersion, overrideVersion) {
-  // openEditModal already waited once, but the form stays open across further
-  // interaction. Gating the write itself is what actually holds the invariant:
-  // no mutation of an event proceeds while a drag on it is unresolved.
-  await settlePendingDrag(primaryId);
+window.submitEdit = async function() {
+  const { primaryId, scope, occDate, parentVersion, overrideVersion } = modalEl.edit;
   const data = collectFormData();
   if (!data.title) { document.getElementById("ef-title").focus(); return; }
-  const now = new Date().toISOString();
-  const primary = localEvents.find(e => e.id === primaryId);
-  if (!primary) return;
-  const seriesIds = new Set([primaryId, ...localEvents.filter(e => e.recurring_event_id === primaryId).map(e => e.id)]);
-  if (warnConflicts(data, seriesIds)) return;
-
+  if (!data.start_date) { document.getElementById("ef-start-date").focus(); return; }
   // One press at a time. The form stays open until the hub has answered: a
   // save that fails outright says so in the form and leaves what was typed in
   // place to send again (formSaveFailed); a refusal still closes it, since
   // the form's contents are then a statement about a version that is gone.
-  formSaving();
+  const form = formSaving();
+  // openEditModal already waited once, but the form stays open across further
+  // interaction. Gating the write itself is what actually holds the invariant:
+  // no mutation of an event proceeds while a drag on it is unresolved.
+  await settlePendingDrag(primaryId);
+  const seriesIds = new Set([primaryId, ...localEvents.filter(e => e.recurring_event_id === primaryId).map(e => e.id)]);
+  try {
+    if (await warnConflicts(form, data, seriesIds)) return;
+  } catch (err) {
+    console.error(err);
+    formSaveFailed(form);
+    return;
+  }
+  // Read after the waits above: a load may have replaced the list.
+  const primary = localEvents.find(e => e.id === primaryId);
+  if (!primary) { closeForm(form); await finishSeriesWrite(false, "saved"); return; }
+  const now = new Date().toISOString();
 
   if (scope === "all" || !primary.recurrence) {
     let changed;
@@ -2566,13 +2720,20 @@ window.submitEdit = async function(primaryId, scope, occDate, parentVersion, ove
                all_day: data.all_day, color: data.color, attendee_ids: data.attendee_ids, recurrence: data.recurrence } });
       ({ changed } = await db(stmt.sql, stmt.params));
     } catch {
-      formSaveFailed();
+      formSaveFailed(form);
       return;
     }
-    closeModal();
+    closeForm(form);
     if (changed === 0) {
       // Refused, not failed: the row is fine, this form's idea of it is not.
-      showWriteError("This event changed somewhere else while you had it open. Your edit was not saved \u2014 reopen it to see the current version.");
+      // Re-read, or reopening would offer the same old version again.
+      const refreshed = await reloadEvents();
+      render();
+      // Or saved by an earlier press whose answer was lost.
+      const current = localEvents.find(e => e.id === primaryId);
+      if (refreshed && current && sameContent(current, data)) return;
+      showWriteError("This event changed somewhere else while you had it open. Your edit was not saved \u2014 "
+        + (refreshed ? "reopen it to see the current version." : "reload to see its current state."));
       return;
     }
     // Applied to the list as it is NOW, not to a snapshot from before the
@@ -2588,8 +2749,6 @@ window.submitEdit = async function(primaryId, scope, occDate, parentVersion, ove
   let applied = true;
   if (scope === "this") {
     const existing = findOverride(primaryId, occDate);
-    const durDays = daysBetween(primary.start_date, primary.end_date);
-    const endDate = data.end_date !== occDate ? data.end_date : addDayStr(data.start_date, durDays);
     if (existing) {
       // Claimed against the PARENT as well as itself. Guarding only the
       // override asks "is this row still as I found it", which stays true
@@ -2603,7 +2762,7 @@ window.submitEdit = async function(primaryId, scope, occDate, parentVersion, ove
         updateEvent({ id: existing.id, version: overrideVersion, now,
           set: { title: data.title, description: data.description, location: data.location,
                start_date: data.start_date, start_time: data.start_time,
-               end_date: endDate, end_time: data.end_time,
+               end_date: data.end_date, end_time: data.end_time,
                all_day: data.all_day, color: data.color, attendee_ids: data.attendee_ids } }),
       ]).catch(() => null);
     } else {
@@ -2614,16 +2773,18 @@ window.submitEdit = async function(primaryId, scope, occDate, parentVersion, ove
       applied = await guardedBatch([
         claimSeries(primary, now, parentVersion),
         insertOverride({ id: exId, primary, occDate, actor: ME?.id ?? null, now,
-          values: { ...data, end_date: endDate, organizer_id: ME?.id ?? null } }),
+          values: { ...data, organizer_id: primary.organizer_id } }),
       ]).catch(() => null);
     }
   } else if (scope === "following") {
-    const rule = JSON.parse(primary.recurrence ?? "{}");
-    // end_type as well as end_date, for the reason splitRecurrence gives: the
-    // renderer honours end_date, but this form builds its rule from end_type,
-    // so a head left saying "never" loses its cap the next time anyone opens
-    // and saves it. deleteEvent's split has always set both.
-    rule.end_date = addDayStr(occDate, -1); rule.end_type = "date";
+    // The form opened on the tail's rule and the occurrence's own dates
+    // (editTargetFor), so what it says now is the new series as it stands.
+    // Started before dates the old one keeps, it would be drawn on top of them.
+    if (occurrencesInRange(primary.start_date, parseRule(primary.recurrence), data.start_date, addDayStr(occDate, -1))
+      .some(day => !findOverride(primaryId, day)?.is_cancelled)) {
+      formSaveFailed(form, `This event already happens between that day and ${fmtDateShort(occDate)}. Choose a later start, or edit all events instead.`);
+      return;
+    }
     const newId = crypto.randomUUID();
     // requireChanges on the cap, for the reason moveFollowing gives: a batch
     // is atomic against ERRORS, and a cap matching no rows is not an error —
@@ -2631,15 +2792,15 @@ window.submitEdit = async function(primaryId, scope, occDate, parentVersion, ove
     // capped, and the two generate over the top of each other.
     applied = await guardedBatch([
       updateEvent({ id: primaryId, version: parentVersion, now,
-        set: { recurrence: JSON.stringify(rule) } }),
+        set: { recurrence: splitSeriesAt(primary, occDate).head } }),
       insertSeries({ id: newId, primary, actor: ME?.id ?? null, now,
-        values: { ...data, start_date: occDate, end_date: occDate,
-                  organizer_id: ME?.id ?? null, recurrence: data.recurrence } }),
+        values: { ...data, organizer_id: primary.organizer_id } }),
+      ...moveExceptions(primary, newId, occDate),
     ]).catch(() => null);
   }
-  if (applied === null) { formSaveFailed(); return; }
-  await loadLocalEvents(); closeModal(); render();
-  if (!applied) showWriteError("This event could not be saved. It may have been changed or removed — the calendar has been refreshed.");
+  if (applied === null) { formSaveFailed(form); return; }
+  closeForm(form);
+  await finishSeriesWrite(applied, "saved");
 };
 
 // ─── Delete ───────────────────────────────────────────────────────────────
@@ -2674,10 +2835,12 @@ async function deleteEvent(primaryId, occDate, scope, parentVersion, overrideVer
   const now = new Date().toISOString();
   const primary = localEvents.find(e => e.id === primaryId);
   if (!primary) return;
+  scope = effectiveScope(scope, primary, occDate);
 
   if (scope === "all" || !primary.recurrence) {
-    const prevEvents = [...localEvents];
-    localEvents = localEvents.filter(e => e.id !== primaryId && e.recurring_event_id !== primaryId);
+    const isDeleted = e => e.id === primaryId || e.recurring_event_id === primaryId;
+    const removed = localEvents.filter(isDeleted);
+    localEvents = localEvents.filter(e => !isDeleted(e));
     closeModal();
     render();
     // Two statements, because one `id=? OR recurring_event_id=?` cannot carry
@@ -2696,12 +2859,19 @@ async function deleteEvent(primaryId, occDate, scope, parentVersion, overrideVer
       { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=?`, params: [primaryId] },
     ]).catch(writeFailed);
     if (applied === null) {
-      localEvents = withPendingDrags(prevEvents);   // a drag may have settled since the snapshot
+      // Only these rows go back, not the whole list as it was: a load may have
+      // finished since.
+      localEvents = withPendingDrags([...localEvents.filter(e => !isDeleted(e)), ...removed]);
       render();
     } else if (!applied) {
-      await loadLocalEvents();
+      const refreshed = await reloadEvents();
       render();
-      showWriteError("This event changed somewhere else while you had it open. It was not deleted \u2014 the calendar has been refreshed.");
+      showWriteError("This event changed somewhere else while you had it open. It was not deleted \u2014 "
+        + (refreshed ? "the calendar has been refreshed." : "reload to see its current state."));
+    } else if (localEvents.some(isDeleted)) {
+      // A load that finished before the delete was answered brought them back.
+      localEvents = localEvents.filter(e => !isDeleted(e));
+      renderPreservingScroll();
     }
     return;
   }
@@ -2736,17 +2906,14 @@ async function deleteEvent(primaryId, occDate, scope, parentVersion, overrideVer
       ]).catch(writeFailed);
     }
   } else if (scope === "following") {
-    const rule = JSON.parse(primary.recurrence ?? "{}");
-    rule.end_date = addDayStr(occDate, -1); rule.end_type = "date";
     applied = await guardedBatch([
       updateEvent({ id: primaryId, version: parentVersion, now,
-        set: { recurrence: JSON.stringify(rule) } }),
+        set: { recurrence: splitSeriesAt(primary, occDate).head } }),
       { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=? AND original_date>=?`, params: [primaryId, occDate] },
     ]).catch(writeFailed);
   }
-  if (applied === null) { closeModal(); render(); return; }
-  await loadLocalEvents(); closeModal(); render();
-  if (!applied) showWriteError("This event could not be deleted. It may have been changed or removed — the calendar has been refreshed.");
+  if (applied === null) { render(); return; }
+  await finishSeriesWrite(applied, "deleted");
 }
 
 // ─── Scope picker ─────────────────────────────────────────────────────────
@@ -2758,9 +2925,9 @@ function openScopeModal(action, primaryId, occDate, dropKey = null) {
   const heading = action === "edit" ? "Edit recurring event"
     : action === "delete" ? "Delete recurring event"
     : "Move recurring event";
-  // The move branch passes an integer key, never the id: _dropScope owns both
-  // closing this modal and suppressing the dismissal cleanup, which a bare
-  // closeModal() in the markup would run against a drop that is going ahead.
+  // The move branch leaves the modal to _dropScope, which owns both closing it
+  // and suppressing the dismissal cleanup, which a bare closeModal() would run
+  // against a drop that is going ahead.
   // Versions are read HERE, when the picker opens, for the reason submitEdit
   // gives: this modal is user-held, and deleteEvent re-reading `localEvents`
   // after it closes would claim whatever changed underneath it. Captured
@@ -2768,10 +2935,13 @@ function openScopeModal(action, primaryId, occDate, dropKey = null) {
   // it writes.
   const delPrimary = action === "delete" ? localEvents.find(e => e.id === primaryId) : null;
   const delOverride = action === "delete" ? findOverride(primaryId, occDate) : null;
-  const pick = (scope) =>
-    action === "move"   ? `_dropScope(${dropKey},'${scope}')`
-    : action === "edit" ? `closeModal();openDirectEdit_('${primaryId}','${scope}','${occDate}')`
-    :                     `closeModal();deleteEvent('${primaryId}','${occDate}','${scope}','${delPrimary?.updated_at ?? ""}','${delOverride?.updated_at ?? ""}')`;
+  const pick = (scope) => {
+    if (action === "move") return _dropScope(dropKey, scope);
+    closeModal();
+    if (action === "delete") return deleteEvent(primaryId, occDate, scope, delPrimary?.updated_at ?? "", delOverride?.updated_at ?? "");
+    const primary = localEvents.find(e => e.id === primaryId);
+    if (primary) openDirectEdit(primary, scope, occDate);
+  };
   const scopeOpts = [
     { scope: "this",      glyph: "pin", label: "This event",               desc: `Only ${fmtDateShort(occDate)}` },
     { scope: "following", glyph: "arrow-right", label: "This and following events", desc: `From ${fmtDateShort(occDate)} onwards` },
@@ -2784,16 +2954,14 @@ function openScopeModal(action, primaryId, occDate, dropKey = null) {
     </div>
     <p style="font-size:.85rem;color:var(--muted);margin-bottom:14px">Which events do you want to ${verb}?</p>
     ${scopeOpts.map(o => `
-      <div class="scope-option" data-testid="scope-option" data-scope="${o.scope}" onclick="${pick(o.scope)}">
+      <div class="scope-option" data-testid="scope-option" data-scope="${o.scope}" onclick="_pickScope('${o.scope}')">
         <span class="scope-icon">${glyph(o.glyph)}</span>
         <div><div class="scope-label">${o.label}</div><div class="scope-desc">${o.desc}</div></div>
       </div>`).join("")}
     <div class="modal-actions"><button class="btn btn-ghost" data-testid="modal-cancel" onclick="closeModal()">Cancel</button></div>`, "event-scope-modal");
+  modalEl.pick = pick;   // not in the markup: ids and versions are stored text
 }
-window.openDirectEdit_ = function(primaryId, scope, occDate) {
-  const primary = localEvents.find(e => e.id === primaryId);
-  if (primary) openDirectEdit(primary, scope, occDate);
-};
+window._pickScope = (scope) => modalEl?.pick?.(scope);
 window.openEditModal   = openEditModal;
 window.confirmDelete   = confirmDelete;
 window.deleteEvent     = deleteEvent;
@@ -2803,7 +2971,7 @@ window.deleteEvent     = deleteEvent;
 // scenario can wait on the specific modal it opened rather than any modal.
 function openModal(html, testid = "modal") {
   closeModal();
-  conflictAck = false;
+  conflictAck = null;
   modalEl = document.createElement("div");
   modalEl.className = "modal-backdrop";
   modalEl.innerHTML = `<div class="modal" data-testid="${testid}">${html}</div>`;
@@ -2854,16 +3022,28 @@ window.openCreateModal = openCreateModal;
 window.openDayPanel    = openDayPanel;
 window.showEvent       = showEvent;
 window._showEvByKey    = _showEvByKey;
-window._hideEvByKey    = _hideEvByKey;
+window._hideCurrent    = _hideCurrent;
 window.closeModal      = closeModal;
 window.closePanels     = closePanels;
 
 // ─── Deep link ────────────────────────────────────────────────────────────
-function handleDeepLink() {
+async function handleDeepLink() {
   const eventId = new URLSearchParams(window.location.search).get("eventId");
   if (!eventId) return;
-  const ev = localEvents.find(e => e.id === eventId) ?? syncedEvents.find(e => e.id === eventId);
-  if (ev) showEvent(ev.id, ev.start_date, ev._primaryId ?? ev.id, ev._occDate ?? ev.start_date);
+  const find = () => localEvents.find(e => e.id === eventId && !e.is_cancelled) ?? syncedEvents.find(e => e.id === eventId);
+  if (!find()) await loadOlderEvents();   // does nothing when everything is held
+  if (modalEl || panelEl) return;   // opened meanwhile: showing the event would close it
+  const ev = find();
+  if (ev?.recurrence) {
+    // Its first date that is still on: the one it began on may have been deleted.
+    const [first] = expandEvents(localEvents.filter(e => e.id === ev.id || e.recurring_event_id === ev.id), ev.start_date, addDayStr(ev.start_date, 400))
+      .sort((a, b) => (a._occDate < b._occDate ? -1 : 1));
+    if (first) showEvent(first.id, first.start_date, first._primaryId, first._occDate);
+    return;
+  }
+  // The date it stands for: `original_date` can be a few days after that.
+  const [occDate] = [...(exceptionsBySeries(localEvents).get(ev?.recurring_event_id) ?? [])].find(([, x]) => x.id === ev.id) ?? [];
+  if (ev) showEvent(ev.id, ev.start_date, ev.recurring_event_id ?? ev.id, occDate ?? ev.original_date ?? ev.start_date);
 }
 
 // ─── Init ─────────────────────────────────────────────────────────────────
@@ -2878,13 +3058,13 @@ async function start() {
   // Read-only members (everyone but the steward in a roster) never see the
   // "+ Event" control — writes would be rejected by the hub anyway.
   if (!canWrite) { const b = document.getElementById("new-event-btn"); if (b) b.style.display = "none"; }
-  await Promise.all([
+  await (firstRead = Promise.all([
     // A failed member read is a failed load too: nobody's name or colour is known.
     fetchMembers().then(() => { rosterFailed = false; }, () => { rosterFailed = true; }),
     // A failed read still draws the calendar, under a banner that offers a retry.
     (async () => { if (DB) { await initDb(); await loadLocalEvents(); } })().catch(() => { loadFailed = true; }),
     loadSyncedEvents(),
-  ]);
+  ]));
   render();
   handleDeepLink();
 }

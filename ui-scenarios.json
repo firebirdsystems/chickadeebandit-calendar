@@ -855,6 +855,392 @@
         { "action": "expectNoText", "text": "Private Referral", "as": "parent" },
         { "action": "expectNoText", "text": "My Cancelled Lunch", "as": "parent" }
       ]
+    },
+    {
+      "name": "a calendar with more events than one read returns still opens, and going back far enough brings in the older ones",
+      "expectsOversizedRead": true,
+      "members": {
+        "member": "adult"
+      },
+      "steps": [
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at) SELECT 'ui-bulk-' || a.value || '-' || b.value, 'Bulk', date('now','-900 days'), date('now','-900 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now') FROM json_each(?) AS a, json_each(?) AS b",
+          "params": ["{{member}}", "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67]", "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74]"]
+        },
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at) VALUES ('ui-soon', 'Dentist Soon', date('now','+3 days'), date('now','+3 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now'))",
+          "params": [
+            "{{member}}"
+          ]
+        },
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at) VALUES ('ui-old', 'Graduation Party', date('now','-430 days'), date('now','-430 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now'))",
+          "params": [
+            "{{member}}"
+          ]
+        },
+        {
+          "action": "open"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"view-agenda\"]"
+        },
+        {
+          "action": "waitFor",
+          "selector": "[data-testid=\"agenda\"]"
+        },
+        {
+          "action": "expectText",
+          "text": "Dentist Soon",
+          "selector": "[data-testid=\"agenda\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "expectText",
+          "text": "Graduation Party",
+          "selector": "[data-testid=\"agenda\"]"
+        }
+      ]
+    },
+    {
+      "name": "an edit refused because the event changed shows the new version when it is reopened, and then saves",
+      "members": {
+        "member": "adult"
+      },
+      "steps": [
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at) VALUES ('ui-stale', 'Dentist', date('now','+3 days'), date('now','+3 days'), 1, 'everyone', 'local', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+          "params": [
+            "{{member}}"
+          ]
+        },
+        {
+          "action": "open"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"view-agenda\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"agenda-event\"][data-event-id=\"ui-stale\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit\"]"
+        },
+        {
+          "action": "waitFor",
+          "selector": "[data-testid=\"event-edit-modal\"]"
+        },
+        {
+          "action": "seedRaw",
+          "sql": "UPDATE app_calendar__events SET title = ?, updated_at = '2026-01-02T00:00:00Z' WHERE id = 'ui-stale'",
+          "params": [
+            "Orthodontist"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#ef-title",
+          "value": "Dentist moved"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit-submit\"]"
+        },
+        {
+          "action": "expectText",
+          "selector": "[data-testid=\"write-error\"]",
+          "text": "reopen it to see the current version"
+        },
+        {
+          "action": "expectText",
+          "selector": "[data-testid=\"agenda-event\"][data-event-id=\"ui-stale\"]",
+          "text": "Orthodontist"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"agenda-event\"][data-event-id=\"ui-stale\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit\"]"
+        },
+        {
+          "action": "fill",
+          "selector": "#ef-title",
+          "value": "Orthodontist at nine"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit-submit\"]"
+        },
+        {
+          "action": "expectText",
+          "selector": "[data-testid=\"agenda-event\"][data-event-id=\"ui-stale\"]",
+          "text": "Orthodontist at nine"
+        }
+      ]
+    },
+    {
+      "name": "an occurrence moved out of the week it belongs to is shown in the week it was moved to",
+      "members": {
+        "member": "adult"
+      },
+      "steps": [
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at, recurrence) VALUES ('ui-moved-series', ?, date('now','weekday 0','-6 days','-21 days'), date('now','weekday 0','-6 days','-21 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now'), ?)",
+          "params": [
+            "Piano",
+            "{{member}}",
+            "{\"freq\":\"weekly\",\"interval\":1}"
+          ]
+        },
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at, recurring_event_id, original_date) VALUES ('ui-moved-one', ?, date('now','weekday 0','-6 days','+2 days'), date('now','weekday 0','-6 days','+2 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now'), 'ui-moved-series', date('now','weekday 0','-6 days','-14 days'))",
+          "params": [
+            "Piano recital",
+            "{{member}}"
+          ]
+        },
+        {
+          "action": "open"
+        },
+        {
+          "action": "waitFor",
+          "selector": "[data-event-id=\"ui-moved-one\"]"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"]",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "name": "changing this and following events keeps each one its full length, and the earlier ones as they were",
+      "members": {
+        "member": "adult"
+      },
+      "steps": [
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, all_day, visibility, source, created_by, created_at, updated_at, recurrence) VALUES ('ui-camp', ?, date('now','weekday 0','-6 days','-14 days'), date('now','weekday 0','-6 days','-13 days'), 1, 'everyone', 'local', ?, datetime('now'), datetime('now'), ?)",
+          "params": [
+            "Camp",
+            "{{member}}",
+            "{\"freq\":\"weekly\",\"interval\":1,\"end_type\":\"never\"}"
+          ]
+        },
+        {
+          "action": "open"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"]",
+          "count": 2
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"allday-event\"] >> nth=0"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"scope-option\"][data-scope=\"following\"]"
+        },
+        {
+          "action": "waitFor",
+          "selector": "[data-testid=\"field-title\"]"
+        },
+        {
+          "action": "fill",
+          "selector": "[data-testid=\"field-title\"]",
+          "value": "Swim camp"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit-submit\"]"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"event-edit-modal\"]",
+          "count": 0
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"][title=\"Swim camp\"]",
+          "count": 2
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"]",
+          "count": 2
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"nav-prev\"]"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"][title=\"Camp\"]",
+          "count": 2
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"allday-event\"]",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "name": "one date of a repeating event made a moment ago can be changed without reloading",
+      "members": {
+        "member": "adult"
+      },
+      "steps": [
+        {
+          "action": "open"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"new-event\"]"
+        },
+        {
+          "action": "fill",
+          "selector": "[data-testid=\"field-title\"]",
+          "value": "Swim"
+        },
+        {
+          "action": "select",
+          "selector": "[data-testid=\"field-repeat\"]",
+          "value": "daily"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-create-submit\"]"
+        },
+        {
+          "action": "waitFor",
+          "selector": "[data-testid=\"event-create-modal\"]",
+          "state": "detached"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"view-agenda\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"agenda-event\"] >> nth=0"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit\"]"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"scope-option\"][data-scope=\"this\"]"
+        },
+        {
+          "action": "fill",
+          "selector": "[data-testid=\"field-title\"]",
+          "value": "Swim gala"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"event-edit-submit\"]"
+        },
+        {
+          "action": "expectCount",
+          "selector": "[data-testid=\"event-edit-modal\"]",
+          "count": 0
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "click",
+          "selector": "[data-testid=\"view-agenda\"]"
+        },
+        {
+          "action": "expectText",
+          "selector": "[data-testid=\"agenda\"]",
+          "text": "Swim gala"
+        }
+      ]
     }
   ]
 }
