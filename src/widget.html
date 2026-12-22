@@ -69,6 +69,7 @@
 <body>
 <script type="module">
 import { hubToday } from "/hub-sdk.js";
+import { upcomingDays, makeRowReader } from "./logic.js";
 
 const DB     = window.__DB_URL ?? "";
 const APP_ID = "calendar";
@@ -93,7 +94,7 @@ async function dbq(sql, params = []) {
   // (403 row policy, 400 bad statement, 507 over quota), and a proxy can
   // answer 200 with a body that is not JSON at all. fetch() rejects on
   // neither, so without this throw a failed read would draw as "nothing here".
-  if (!res.ok || !json || typeof json !== "object" || json.error) throw new Error(json?.error || `Database request failed (${res.status})`);
+  if (!res.ok || !json || typeof json !== "object" || json.error) throw Object.assign(new Error(json?.error || `Database request failed (${res.status})`), { status: res.status });
   return json;
 }
 
@@ -111,38 +112,35 @@ function fmtDay(dateStr) {
   const tomorrow = new Date(TODAY + "T00:00:00Z");
   tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
   if (dateStr === tomorrow.toISOString().slice(0,10)) return "Tomorrow";
-  return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  // A year or more away, the day alone would read as the coming one.
+  const year = dateStr >= `${Number(TODAY.slice(0, 4)) + 1}${TODAY.slice(4)}` ? "numeric" : undefined;
+  return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year });
 }
 
+const COLUMNS = "id, title, start_date, end_date, start_time, all_day, color, recurrence, recurring_event_id, original_date, is_cancelled, updated_at";
+const MAX_ONE_OFFS = 50;
+// By either date: one stored to end before it starts is on the day it starts.
+// A start that is no date is on no day, and must not use up the limit.
+const readOneOffs = async () => (await dbq(
+  `SELECT ${COLUMNS} FROM app_calendar__events
+   WHERE ((end_date >= ? AND date(end_date) = end_date) OR start_date >= ?) AND date(start_date) = start_date AND is_cancelled = 0 AND recurrence IS NULL AND recurring_event_id IS NULL
+   ORDER BY start_date, start_time LIMIT ${MAX_ONE_OFFS}`, [TODAY, TODAY])).rows;
+// Every series and every change to one date of it, whatever its age: a series is
+// stored under its first date, and its rule can only be read here. (`> ''` lets
+// SQLite use an index for each half.)
+const REPEATING = `SELECT ${COLUMNS} FROM app_calendar__events WHERE ((recurrence IS NOT NULL AND start_date > '') OR recurring_event_id > '')`;
+const readRepeating = makeRowReader(
+  async () => (await dbq(REPEATING)).rows,
+  async (after, limit) => (await dbq(`${REPEATING} AND id > ? ORDER BY id LIMIT ?`, [after, limit])).rows,
+);
+
 async function load() {
-  // Get today's events plus next upcoming events (limit to avoid clutter)
-  const { rows } = await dbq(
-    `SELECT id, title, start_date, start_time, all_day, color
-     FROM app_calendar__events
-     WHERE start_date >= ? AND is_cancelled = 0
-     -- start_time is plaintext (_time suffix), so it orders as clock time.
-     -- NULL sorts first, which is the all-day-first rule the CASE used to
-     -- spell out, so the per-day sort below is now belt and braces.
-     ORDER BY start_date ASC, start_time ASC
-     LIMIT 15`,
-    [TODAY]
-  );
-
-  // Show today's events + up to 3 future days that have events, capped at 10 rows total
-  const groups = new Map();
-  for (const r of rows) {
-    if (!groups.has(r.start_date)) groups.set(r.start_date, []);
-    groups.get(r.start_date).push(r);
-  }
-  for (const dayRows of groups.values()) {
-    dayRows.sort((a, b) =>
-      (a.start_time == null ? 0 : 1) - (b.start_time == null ? 0 : 1)
-      || (a.start_time ?? "").localeCompare(b.start_time ?? "")
-    );
-  }
-
-  // Keep today + next 3 non-empty days
-  const days = [...groups.keys()].slice(0, 4);
+  const [oneOffs, repeating] = await Promise.all([readOneOffs(), readRepeating()]);
+  // A full read of one-offs may have more behind it: draw no day past its last.
+  const last = oneOffs.length === MAX_ONE_OFFS ? oneOffs[oneOffs.length - 1].start_date : null;
+  // Today and the next days that have something on them, four in all.
+  const groups = upcomingDays([...oneOffs, ...repeating], TODAY, 4, last !== null && last < TODAY ? TODAY : last);
+  const days = [...groups.keys()];
 
   const dateStr = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
 

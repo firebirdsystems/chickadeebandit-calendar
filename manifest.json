@@ -243,15 +243,20 @@
   "glance": {
     "source": {
       "kind": "sql",
-      "query": "SELECT title, start_date AS at FROM app_calendar__events WHERE is_cancelled = 0 AND start_date >= :today ORDER BY start_date LIMIT 3"
+      "query": "SELECT id, title, start_date, start_time, end_date, recurrence, recurring_event_id, original_date, is_cancelled, updated_at FROM app_calendar__events WHERE (recurrence > '' AND start_date > '' AND date(start_date) = start_date) OR (recurring_event_id > '' AND (end_date >= :today OR original_date >= date(:today, '-1 year'))) OR (recurring_event_id IS NULL AND is_cancelled = 0 AND start_date >= :today AND date(start_date) = start_date) ORDER BY (recurrence IS NULL AND recurring_event_id IS NULL), start_date LIMIT 2000",
+      "repeating": { "days": 400, "limit": 3 }
     },
-    "display": { "template": "list", "title": "title", "when": "at" }
+    "display": { "template": "list", "title": "title", "when": "start_date" }
   },
   "icon": "📅",
   "ai_access": {
     "allowed": true,
     "mode": "read_write",
     "db_exports": ["upcoming_events", "events_this_week"],
+    "repeating_exports": {
+      "upcoming_events": { "days": 400, "limit": 100 },
+      "events_this_week": { "days": 7, "limit": 50 }
+    },
     "db_mutations": ["cancel_event", "reschedule_event"],
     "db_inserts": ["add_event"]
   }

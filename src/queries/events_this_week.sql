@@ -7,16 +7,22 @@ SELECT
   all_day,
   location,
   organizer_id,
-  attendee_ids
+  attendee_ids,
+  recurrence,
+  recurring_event_id,
+  original_date,
+  is_cancelled,
+  updated_at
 FROM app_calendar__events
-WHERE is_cancelled  = 0
--- `start_date` is a household-local calendar date, so the window has to be
--- anchored to :today (bound by the hub to the household's local date) rather
--- than to CURRENT_DATE / date('now'), both of which are UTC.
-  AND start_date   >= :today
-  AND start_date   <= date(:today, '+7 days')
--- start_time is plaintext (the platform skip-list covers the _time suffix), so
--- it orders as clock time. NULL sorts first in SQLite, which puts all-day
--- events at the top of each day — the order the app renders.
-ORDER BY start_date, start_time
-LIMIT 50
+-- Put on their dates by the hub, as in upcoming_events.sql. `:today` is the
+-- household's own date, where CURRENT_DATE and date('now') are UTC.
+-- `> ''` is IS NOT NULL in a form SQLite looks up in an index inside an OR.
+-- A start that is no date is on no day, and must not use up the LIMIT. An end
+-- before the start still shows on the day it starts, as in the app.
+WHERE (recurrence > '' AND start_date > '' AND date(start_date) = start_date)
+  OR (recurring_event_id > '' AND (end_date >= :today OR original_date >= date(:today, '-1 year')))
+  OR (recurring_event_id IS NULL AND is_cancelled = 0
+      AND date(start_date) = start_date
+      AND (end_date >= :today OR start_date >= :today) AND start_date <= date(:today, '+7 days'))
+ORDER BY (recurrence IS NULL AND recurring_event_id IS NULL), start_date, start_time
+LIMIT 2000

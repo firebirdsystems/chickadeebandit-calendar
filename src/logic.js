@@ -201,6 +201,7 @@ export function spreadAcrossDays(events, rangeStart, rangeEnd) {
 export function describeRecurrence(rule) {
   if (!rule) return "";
   const { freq, interval = 1, days } = rule;
+  if (!Number.isInteger(interval) || interval < 1) return "";   // it does not repeat
   const n = interval === 1 ? "" : `${interval} `;
   if (freq === "daily")   return interval === 1 ? "Daily" : `Every ${interval} days`;
   if (freq === "weekly") {
@@ -678,21 +679,33 @@ export function exceptionsBySeries(rows) {
   return bySeries;
 }
 
+/** How many times a rule repeats, or null for no limit: a number or its text.
+ *  The hub's function of this name is the same (calendar-feed.ts). */
+export function ruleCount(rule) {
+  if (typeof rule.count !== "number" && typeof rule.count !== "string") return null;
+  const count = Number(rule.count);
+  return Number.isFinite(count) ? count : null;
+}
+
 /**
  * A stored rule, or null when there is none or it is not one. The one way in:
  * the text can be any member's, so days it does not know are dropped here, and
  * `end_type`, which only this app's form writes, is filled in from the limit
- * the rule has.
+ * the rule has. An object where a rule holds a number or a date is read as
+ * null: the first sum or comparison would throw on it, and take every view
+ * down. (`storedRule` in the hub's calendar-feed.ts does the same.)
  */
 export function parseRule(recurrence) {
   let rule;
   try { rule = JSON.parse(recurrence || "null"); } catch { return null; }
   if (!rule || typeof rule !== "object" || Array.isArray(rule)) return null;
-  const known = { ...rule };
+  const known = Object.fromEntries(Object.entries(rule).map(([key, value]) => [key, typeof value === "object" ? null : value]));
   if (Array.isArray(rule.days)) known.days = rule.days.filter((d) => DAY_NAMES.includes(d));
   else delete known.days;
-  if (typeof rule.count === "string" && Number.isFinite(Number(rule.count))) known.count = Number(rule.count);
-  known.end_type ??= rule.count != null ? "count" : isDateStr(rule.end_date) ? "date" : "never";
+  const count = ruleCount(rule);
+  if (count === null) delete known.count;
+  else known.count = count;
+  known.end_type ??= count !== null ? "count" : isDateStr(rule.end_date) ? "date" : "never";
   return known;
 }
 
@@ -741,6 +754,55 @@ export function expandEvents(rows, rangeStart, rangeEnd) {
     }
   }
   return out;
+}
+
+/**
+ * The first `maxDays` days from `today` on that have something on them, as
+ * day → events, all-day events first. Series are looked at 400 days ahead, a
+ * one-off event however far off it is, as in the hub's `repeating` reads; and
+ * nothing past `through`: the last day the caller holds every one-off event for.
+ */
+export function upcomingDays(rows, today, maxDays, through = null) {
+  const furthest = through ?? "9999-12-31";
+  const upTo = (day) => (day.length > 10 || day > furthest ? furthest : day);
+  const days = new Map();
+  const add = (from, to, wanted = () => true) => {
+    const entries = spreadAcrossDays(expandEvents(rows, from, to).filter(wanted), from, to);
+    entries.sort((a, b) => a._date.localeCompare(b._date)
+      || (b.all_day ? 1 : 0) - (a.all_day ? 1 : 0)
+      || (a.start_time ?? "").localeCompare(b.start_time ?? ""));
+    for (const ev of entries) {
+      if (!days.has(ev._date)) {
+        if (days.size === maxDays) break;
+        days.set(ev._date, []);
+      }
+      days.get(ev._date).push(ev);
+    }
+  };
+  let end;
+  for (const ahead of [14, 90, 400]) {
+    end = upTo(addDayStr(today, ahead));
+    days.clear();
+    add(today, end);
+    if (days.size === maxDays || end === furthest) return days;
+  }
+  // Past there, one-off events and whatever is still running: a few days at a
+  // time, and over the empty years between them.
+  const horizon = end;
+  const known = (ev) => !ev._primaryId || ev._date <= horizon;
+  const starts = rows.filter((ev) => !ev.recurrence && !ev.recurring_event_id && !ev.is_cancelled && isDateStr(ev.start_date))
+    .map((ev) => ev.start_date).sort();
+  while (days.size < maxDays && end !== furthest) {
+    const from = addDayStr(end, 1);
+    const found = days.size;
+    end = upTo(addDayStr(from, maxDays - 1));
+    add(from, end, known);
+    if (days.size > found) continue;
+    const next = starts.find((day) => day > end);
+    if (next === undefined || next > furthest) break;
+    end = addDayStr(next, -1);
+  }
+  return days;
 }
 
 /** How many days past its first an event, or each one of a series, runs. */
@@ -1204,7 +1266,7 @@ export function seriesDates(startDate, rule) {
   const several = rule.freq === "weekly" && chosen.length > 1;
   const restOfWeek = chosen.filter((x) => x > start.getDay());
   const last = isDateStr(rule.end_date) ? rule.end_date : null;
-  const count = rule.count !== undefined && rule.count !== null && Number.isFinite(Number(rule.count)) ? Number(rule.count) : Infinity;
+  const count = ruleCount(rule) ?? Infinity;
   const stepDays = rule.freq === "daily" ? interval : interval * 7;
   const stepMonths = rule.freq === "monthly" ? interval : rule.freq === "yearly" ? interval * 12 : 0;
 

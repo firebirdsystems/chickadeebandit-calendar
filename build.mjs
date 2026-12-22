@@ -232,7 +232,8 @@ function surfaceErrors(m) {
           }
         }
         const lim = limitOf(q);
-        if (d.template === "list" && lim !== null && lim > 5) {
+        // A repeating query returns stored rows; `repeating.limit` bounds the card.
+        if (d.template === "list" && !glance.source.repeating && lim !== null && lim > 5) {
           errs.push(`manifest.glance.source.query LIMIT must be at most 5 for a list glance (got ${lim})`);
         }
       }

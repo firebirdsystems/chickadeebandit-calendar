@@ -4,7 +4,7 @@ import {
   p2, toDateStr, parseLD, addDaysObj, addDayStr, daysBetween, getWeekStart,
   timeToMins, fmtTime, fmtDate, fmtDateShort,
   normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays, drawnSpanMins,
-  describeRecurrence, occurrencesInRange, seriesDates, parseRule, firstChosenDay, attendeeIds, moveExceptions,
+  describeRecurrence, upcomingDays, occurrencesInRange, seriesDates, parseRule, firstChosenDay, attendeeIds, moveExceptions,
   memberIdsOf, eventsOverlap, findMemberConflicts, searchableFields,
   SNAP_MINS, DEFAULT_DURATION_MINS,
   minsToTime, snapMins, pxToMins, eventSpanMins, isDraggableSpan, MAX_END_MINS,
@@ -1766,6 +1766,51 @@ describe("the event form's rules", () => {
     expect(parseRule('{"freq":"weekly","end_date":"2026-12-31"}').end_type).toBe("date");
     expect(parseRule('{"freq":"weekly"}').end_type).toBe("never");
     for (const bad of ["", null, "x", "null", "[]", "3"]) expect(parseRule(bad)).toBe(null);
+    // `Number()` throws on the first of these: one such event took every view down.
+    for (const count of ['{"valueOf":1,"toString":1}', "[3]", "true", '"abc"']) {
+      const rule = parseRule(`{"freq":"weekly","count":${count}}`);
+      expect(rule).toEqual({ freq: "weekly", end_type: "never" });
+      // Nor does any other of its fields, in a view or in the words for it.
+      for (const key of ["freq", "interval", "end_date", "month_day"]) {
+        const odd = `{"freq":"monthly","${key}":{"valueOf":1,"toString":1}}`;
+        expect(() => describeRecurrence(parseRule(odd))).not.toThrow();
+        expect(expandEvents([{ id: "s", start_date: "2026-01-06", end_date: "2026-01-06", recurrence: odd }], "2026-01-06", "2026-01-06")).toHaveLength(1);
+      }
+      expect(seriesDates("2026-01-06", JSON.parse(`{"freq":"weekly","count":${count}}`)).has("2030-01-01")).toBe(true);
+    }
+  });
+});
+
+describe("upcomingDays past the days it looks at for series", () => {
+  const TODAY = "2026-12-22";
+  const day = (n) => addDayStr(TODAY, n);
+  const ev = (id, from, to = from, more = {}) => ({ id, title: id, start_date: day(from), end_date: day(to), ...more });
+  const on = (rows, through) => [...upcomingDays(rows, TODAY, 4, through)].map(([d, evs]) => `${daysBetween(TODAY, d)} ${evs.map((e) => e.id)}`);
+  const yearly = { recurrence: '{"freq":"yearly","interval":1}' };
+
+  it("shows every day of an event that runs over the edge", () => {
+    expect(on([ev("trip", 400, 403)])).toEqual(["400 trip", "401 trip", "402 trip", "403 trip"]);
+    // Its next date is day 400, whatever its first was.
+    expect(on([{ id: "s", start_date: "2020-01-26", end_date: "2020-01-28", ...yearly }])).toEqual(["35 s", "36 s", "37 s", "400 s"]);
+    expect(on([{ id: "s", start_date: "2028-01-26", end_date: "2028-01-28", ...yearly }])).toEqual(["400 s", "401 s", "402 s"]);
+  });
+
+  it("joins up what starts just after the edge, and later still", () => {
+    expect(on([ev("a", 399, 401), ev("b", 401, 402)])).toEqual(["399 a", "400 a", "401 a,b", "402 b"]);
+    expect(on([ev("a", 900), ev("b", 902, 906)])).toEqual(["900 a", "902 b", "903 b", "904 b"]);
+    expect(on([ev("a", 900), ev("b", 5000), ev("c", 90000)])).toEqual(["900 a", "5000 b", "90000 c"]);
+  });
+
+  it("starts no series past the edge, and goes no further than it is told", () => {
+    expect(on([ev("a", 402), ev("s", 401, 401, yearly)])).toEqual(["402 a"]);
+    expect(on([ev("trip", 400, 403), ev("b", 900)], day(401))).toEqual(["400 trip", "401 trip"]);
+  });
+
+  it("is quick for a calendar full of far-off events", () => {
+    const many = Array.from({ length: 2000 }, (_, i) => ev(`e${i}`, 500 + i * 300, 500 + i * 300, i % 2 ? yearly : {}));
+    const from = performance.now();
+    expect(on(many)).toHaveLength(4);
+    expect(performance.now() - from).toBeLessThan(2000);
   });
 });
 

@@ -100,15 +100,15 @@
       "steps": [
         {
           "action": "seedRaw",
-          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, created_by, visibility, created_at, updated_at) VALUES ('ev-future', 'Reunion', '2099-06-01', '2099-06-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-future2', 'Graduation', '2099-07-01', '2099-07-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-past', 'Old party', '2020-01-01', '2020-01-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-          "params": ["{{owner}}", "{{owner}}", "{{owner}}"]
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, created_by, visibility, created_at, updated_at) VALUES ('ev-future', 'Reunion', '2099-06-01', '2099-06-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-future2', 'Graduation', '2099-07-01', '2099-07-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-backwards', 'Typo', '2099-05-01', '2020-01-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-past', 'Old party', '2020-01-01', '2020-01-01', ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+          "params": ["{{owner}}", "{{owner}}", "{{owner}}", "{{owner}}"]
         },
         {
           "action": "named",
           "as": "owner",
           "kind": "query",
           "name": "upcoming_events",
-          "expect": { "status": 200, "rowCount": 2, "rowsContain": [{ "id": "ev-future" }, { "id": "ev-future2" }] }
+          "expect": { "status": 200, "rowCount": 3, "rowsContain": [{ "id": "ev-future" }, { "id": "ev-future2" }] }
         },
         {
           "action": "named",
@@ -123,7 +123,37 @@
           "as": "owner",
           "kind": "query",
           "name": "upcoming_events",
-          "expect": { "status": 200, "rowCount": 1, "rowsContain": [{ "id": "ev-future" }] }
+          "expect": { "status": 200, "rowCount": 2, "rowsContain": [{ "id": "ev-future" }] }
+        }
+      ]
+    },
+    {
+      "name": "the assistant's queries put a repeating event on its coming dates, without a cancelled one",
+      "members": { "owner": "adult", "other": "adult" },
+      "steps": [
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, recurrence, created_by, visibility, created_at, updated_at) VALUES ('ev-series', 'Swimming', date('now', '-699 days'), date('now', '-699 days'), ?, ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('ev-private', 'Therapy', date('now', '-699 days'), date('now', '-699 days'), ?, ?, 'private', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+          "params": ["{\"freq\":\"daily\",\"interval\":3}", "{{owner}}", "{\"freq\":\"daily\",\"interval\":3}", "{{owner}}"]
+        },
+        {
+          "action": "seedRaw",
+          "sql": "INSERT INTO app_calendar__events (id, title, start_date, end_date, recurring_event_id, original_date, is_cancelled, created_by, visibility, created_at, updated_at) VALUES ('ev-off', 'Swimming', date('now', '+3 days'), date('now', '+3 days'), 'ev-series', date('now', '+3 days'), 1, ?, 'everyone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+          "params": ["{{owner}}"]
+        },
+        {
+          "action": "named",
+          "as": "other",
+          "kind": "query",
+          "name": "events_this_week",
+          "expect": { "status": 200, "rowCount": 2, "rowsContain": [{ "id": "ev-series", "title": "Swimming", "repeats": true }] }
+        },
+        {
+          "action": "named",
+          "as": "other",
+          "kind": "query",
+          "name": "upcoming_events",
+          "expect": { "status": 200, "rowCount": 100, "rowsContain": [{ "id": "ev-series", "repeats": true }] }
         }
       ]
     },
