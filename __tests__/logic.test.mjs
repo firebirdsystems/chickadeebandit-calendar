@@ -4,7 +4,7 @@ import {
   p2, toDateStr, parseLD, addDaysObj, addDayStr, daysBetween, getWeekStart,
   timeToMins, fmtTime, fmtDate, fmtDateShort,
   normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays, drawnSpanMins,
-  describeRecurrence, advanceCursor,
+  describeRecurrence, advanceCursor, occurrencesInRange,
   memberIdsOf, eventsOverlap, findMemberConflicts, searchableFields,
   SNAP_MINS, DEFAULT_DURATION_MINS,
   minsToTime, snapMins, pxToMins, eventSpanMins, isDraggableSpan, MAX_END_MINS,
@@ -14,8 +14,34 @@ import {
   isSeriesOccurrence, isSeriesException, dragMayChangeDay, splitRecurrence,
   seriesConflictCandidate,
   AUTOSCROLL_ZONE_PX, AUTOSCROLL_MAX_PX,
-  updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
+  exceptionsBySeries, updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
 } from "../src/logic.js";
+
+// ── Two exceptions to one occurrence ──────────────────────────────────────────
+
+describe("exceptionsBySeries", () => {
+  const ex = (id, updated_at, rest = {}) => ({ id, updated_at, recurring_event_id: "s", original_date: "2026-07-09", ...rest });
+  const pick = (rows) => exceptionsBySeries(rows).get("s")?.get("2026-07-09")?.id;
+
+  it("the later-edited one applies, whatever order they are listed in", () => {
+    const older = ex("z", "2026-07-01T00:00:00.000Z");
+    const newer = ex("a", "2026-07-02T00:00:00.000Z", { is_cancelled: 1 });
+    expect(pick([older, newer])).toBe("a");
+    expect(pick([newer, older])).toBe("a");
+  });
+
+  it("a tie goes to the greater id", () => {
+    const at = "2026-07-01T00:00:00.000Z";
+    expect(pick([ex("b", at), ex("a", at)])).toBe("b");
+    expect(pick([ex("a", at), ex("b", at)])).toBe("b");
+  });
+
+  it("keeps each series and date apart, and ignores rows that are not exceptions", () => {
+    const map = exceptionsBySeries([ex("a", "1"), ex("b", "2", { original_date: "2026-07-10" }), ex("c", "3", { recurring_event_id: "t" }), { id: "s", updated_at: "9" }]);
+    expect([...map.keys()]).toEqual(["s", "t"]);
+    expect([...map.get("s").values()].map((e) => e.id)).toEqual(["a", "b"]);
+  });
+});
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -1518,5 +1544,52 @@ describe("dropIsStale", () => {
 
   it("stops a drop whose rows have gone", () => {
     expect(dropIsStale(drop, undefined, undefined)).toBe(true);
+  });
+});
+
+// ── occurrencesInRange ────────────────────────────────────────────────────────
+describe("occurrencesInRange", () => {
+  /** The rule walked one step at a time from its start: slow, and right. */
+  const walk = (start, rule, rs, re) => {
+    const out = [];
+    let seen = 0;
+    for (let c = parseLD(start); toDateStr(c) <= re; c = advanceCursor(c, rule)) {
+      if (rule.end_date && toDateStr(c) > rule.end_date) break;
+      if (rule.count != null && seen++ >= rule.count) break;
+      if (toDateStr(c) >= rs) out.push(toDateStr(c));
+    }
+    return out;
+  };
+
+  it("still draws a weekday series that began decades ago", () => {
+    const weekdays = { freq: "weekly", days: ["mon", "tue", "wed", "thu", "fri"] };
+    expect(occurrencesInRange("1990-01-01", weekdays, "2026-12-14", "2026-12-20"))
+      .toEqual(["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]);
+  });
+
+  it("counts the occurrences it jumped over", () => {
+    const rule = { freq: "weekly", days: ["mon", "wed", "fri"], count: 300 };
+    expect(occurrencesInRange("2024-01-01", rule, "2025-11-24", "2025-12-31"))
+      .toEqual(["2025-11-24", "2025-11-26", "2025-11-28"]);
+    expect(occurrencesInRange("2024-01-01", rule, "2026-01-01", "2026-12-31")).toEqual([]);
+  });
+
+  it("agrees with walking the rule from its start", () => {
+    const rules = [
+      { freq: "daily", interval: 3 },
+      { freq: "weekly" },
+      { freq: "weekly", days: ["sun", "sat"] },
+      { freq: "weekly", interval: 2, days: ["tue", "thu"] },
+      { freq: "weekly", interval: 3, days: ["sun", "wed", "sat"] },
+      { freq: "weekly", interval: 2, days: ["mon", "thu"], count: 151 },
+      { freq: "weekly", days: ["wed", "sat"], end_date: "2026-02-14" },
+    ];
+    for (let offset = 0; offset < 2500; offset += 61) {
+      const start = toDateStr(new Date(2020, 0, 1 + offset));
+      for (const rule of rules) {
+        expect(occurrencesInRange(start, rule, "2026-01-20", "2026-04-02"), `${start} ${JSON.stringify(rule)}`)
+          .toEqual(walk(start, rule, "2026-01-20", "2026-04-02"));
+      }
+    }
   });
 });

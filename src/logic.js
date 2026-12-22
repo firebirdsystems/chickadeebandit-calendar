@@ -618,6 +618,27 @@ export function isSeriesException(ev) {
 }
 
 /**
+ * The exception that applies to each occurrence: series id -> original date ->
+ * row. Two members can each have written one for the same date; the one that
+ * applies is the later-edited, then the greater id, never the one that happens
+ * to be listed first or last. The hub's calendar feed and external calendar
+ * sync choose by the same rule (`supersedesException` in its
+ * calendar-feed.ts), so change both or neither.
+ */
+export function exceptionsBySeries(rows) {
+  const rank = (ev) => String(ev.updated_at) + String(ev.id);
+  const bySeries = new Map();
+  for (const ev of rows) {
+    if (!ev.recurring_event_id || !ev.original_date) continue;
+    let byDate = bySeries.get(ev.recurring_event_id);
+    if (!byDate) bySeries.set(ev.recurring_event_id, byDate = new Map());
+    const held = byDate.get(ev.original_date);
+    if (!held || rank(ev) > rank(held)) byDate.set(ev.original_date, ev);
+  }
+  return bySeries;
+}
+
+/**
  * Whether a drag of this event may land it on a different DAY.
  *
  * Yes for a standalone event; no for a recurring occurrence, and the asymmetry
@@ -980,4 +1001,60 @@ export function editTargetFor({ primary, override, scope, occDate }) {
 export function dropIsStale(drop, primary, ev) {
   return primary?.updated_at !== drop?.primary?.updated_at
       || ev?.updated_at !== drop?.ev?.updated_at;
+}
+
+// `count` belongs to the SERIES — "ten lessons" is the first ten, not ten in
+// whatever range is on screen. A counted rule therefore counts every
+// occurrence from its start, the ones the skip-ahead jumps over included, and
+// keeps those in range. Applied to the occurrences emitted instead, every month drawn after
+// the series began handed out the whole count again.
+// The hub's ICS feed carries a port of this function (calendar-feed.ts in the
+// hub repo): keep the two in step.
+export function occurrencesInRange(startDate, rule, rangeStart, rangeEnd) {
+  const results = [];
+  const rs = parseLD(rangeStart), re = parseLD(rangeEnd);
+  const ruleEnd = rule.end_date ? parseLD(rule.end_date) : null;
+  // A count that is not a number is no count at all.
+  const counted = rule.count != null && Number.isFinite(Number(rule.count));
+  let seen = 0;
+  let cursor = parseLD(startDate);
+  if (cursor < rs) {
+    // Jump most of the way to the range rather than walking there. Each jump
+    // is a whole number of the rule's own steps, so for a counted rule the
+    // occurrences jumped over are that many, and they are counted.
+    const { freq, interval: iv = 1 } = rule;
+    let skipped = 0;
+    if (freq === "daily") { skipped = Math.max(0, Math.floor((rs - cursor) / 86400000 / iv) - 1); cursor = addDaysObj(cursor, skipped * iv); }
+    else if (freq === "weekly" && (!rule.days || rule.days.length <= 1)) { skipped = Math.max(0, Math.floor((rs - cursor) / (86400000 * 7 * iv)) - 1); cursor = addDaysObj(cursor, skipped * 7 * iv); }
+    else if (freq === "weekly" && Array.isArray(rule.days)) {
+      // Several days a week (`advanceCursor`): the start date, the chosen days
+      // after it in its own Sunday-to-Saturday week, then every chosen day of
+      // every `iv`-th week after that. Jump to the first chosen day of a
+      // series week at least one series week short of the window, and charge
+      // the count for everything in between: the start, the rest of its week,
+      // and `n` for each whole series week passed.
+      const sel = [...new Set(rule.days.map((x) => DAY_NAMES.indexOf(x)).filter((x) => x >= 0))].sort((a, b) => a - b);
+      if (sel.length > 0 && Number.isInteger(iv) && iv >= 1) {
+        const startDay = cursor.getDay();
+        const week0 = addDaysObj(cursor, -startDay);
+        const weeks = Math.floor(Math.round((rs.getTime() - week0.getTime()) / 86400000) / 7);
+        const j = Math.floor(weeks / iv) - 1;
+        if (j >= 1) {
+          skipped = 1 + sel.filter((x) => x > startDay).length + (j - 1) * sel.length;
+          cursor = addDaysObj(week0, j * iv * 7 + sel[0]);
+        }
+      }
+    }
+    else if (freq === "monthly") { const mo = (rs.getFullYear() - cursor.getFullYear()) * 12 + rs.getMonth() - cursor.getMonth(); skipped = Math.max(0, Math.floor(mo / iv) - 1); cursor.setMonth(cursor.getMonth() + skipped * iv); }
+    else if (freq === "yearly") { const yr = rs.getFullYear() - cursor.getFullYear(); skipped = Math.max(0, Math.floor(yr / iv) - 1); cursor.setFullYear(cursor.getFullYear() + skipped * iv); }
+    if (counted && Number.isFinite(skipped)) seen = skipped;
+  }
+  let iter = 0;
+  while (cursor <= re && results.length < 10000 && iter++ < 3000) {
+    if (ruleEnd && cursor > ruleEnd) break;
+    if (counted && seen++ >= Number(rule.count)) break;
+    if (cursor >= rs) results.push(toDateStr(cursor));
+    cursor = advanceCursor(cursor, rule);
+  }
+  return results;
 }

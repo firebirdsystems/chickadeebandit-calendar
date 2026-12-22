@@ -489,7 +489,7 @@ import {
   p2, toDateStr, parseLD, addDaysObj, addDayStr, todayStr, daysBetween, getWeekStart,
   timeToMins, fmtTime, fmtDate, fmtDateShort,
   normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays,
-  describeRecurrence, advanceCursor,
+  describeRecurrence, occurrencesInRange,
   memberIdsOf, findMemberConflicts, searchableFields,
   eventSpanMins, drawnSpanMins, applyMove, applyResize, isDraggableEvent,
   applyMoveAcrossDays, pickColumnDate, autoScrollVelocity,
@@ -498,6 +498,7 @@ import {
   seriesConflictCandidate,
   updateEvent, claimSeries, insertOverride, insertSeries, editTargetFor, dropIsStale,
   createPendingDrags,
+  exceptionsBySeries,
 } from "./logic.js";
 
 const CONTEXT = window.__CONTEXT_URL ?? "";
@@ -737,13 +738,7 @@ async function loadSyncedEvents() {
 // A caller that wants each event ONCE — the conflict check — turns it off.
 function eventsForRange(rangeStart, rangeEnd, { filtered = true, spread = true } = {}) {
   const results = [];
-  const exMap = {};
-  for (const ev of localEvents) {
-    if (ev.recurring_event_id) {
-      if (!exMap[ev.recurring_event_id]) exMap[ev.recurring_event_id] = {};
-      exMap[ev.recurring_event_id][ev.original_date] = ev;
-    }
-  }
+  const exceptions = exceptionsBySeries(localEvents);
   for (const ev of localEvents) {
     if (ev.recurring_event_id) continue;
     if (ev.is_cancelled) continue; // removed by a rule or an assistant
@@ -756,7 +751,7 @@ function eventsForRange(rangeStart, rangeEnd, { filtered = true, spread = true }
       // An occurrence that began before the range can still reach into it.
       const occs = occurrencesInRange(ev.start_date, rule, spread && durDays > 0 ? addDayStr(rangeStart, -durDays) : rangeStart, rangeEnd);
       for (const occ of occs) {
-        const ex = exMap[ev.id]?.[occ];
+        const ex = exceptions.get(ev.id)?.get(occ);
         if (ex?.is_cancelled) continue;
         if (ex) results.push({ ...ex, _date: ex.start_date, _primaryId: ev.id, _occDate: occ });
         else results.push({ ...ev, start_date: occ, end_date: addDayStr(occ, durDays), _date: occ, _virtual: true, _primaryId: ev.id, _occDate: occ });
@@ -779,43 +774,6 @@ function eventsForRange(rangeStart, rangeEnd, { filtered = true, spread = true }
     return 0;
   });
 }
-// `count` belongs to the SERIES — "ten lessons" is the first ten, not ten in
-// whatever range is on screen. A counted rule therefore counts every
-// occurrence from its start, the ones the skip-ahead jumps over included, and
-// keeps those in range. Applied to the occurrences emitted instead, every month drawn after
-// the series began handed out the whole count again.
-// The hub's ICS feed carries a port of this function (calendar-feed.ts in the
-// hub repo): keep the two in step.
-function occurrencesInRange(startDate, rule, rangeStart, rangeEnd) {
-  const results = [];
-  const rs = parseLD(rangeStart), re = parseLD(rangeEnd);
-  const ruleEnd = rule.end_date ? parseLD(rule.end_date) : null;
-  // A count that is not a number is no count at all.
-  const counted = rule.count != null && Number.isFinite(Number(rule.count));
-  let seen = 0;
-  let cursor = parseLD(startDate);
-  if (cursor < rs) {
-    // Jump most of the way to the range rather than walking there. Each jump
-    // is a whole number of the rule's own steps, so for a counted rule the
-    // occurrences jumped over are that many, and they are counted.
-    const { freq, interval: iv = 1 } = rule;
-    let skipped = 0;
-    if (freq === "daily") { skipped = Math.max(0, Math.floor((rs - cursor) / 86400000 / iv) - 1); cursor = addDaysObj(cursor, skipped * iv); }
-    else if (freq === "weekly" && (!rule.days || rule.days.length <= 1)) { skipped = Math.max(0, Math.floor((rs - cursor) / (86400000 * 7 * iv)) - 1); cursor = addDaysObj(cursor, skipped * 7 * iv); }
-    else if (freq === "monthly") { const mo = (rs.getFullYear() - cursor.getFullYear()) * 12 + rs.getMonth() - cursor.getMonth(); skipped = Math.max(0, Math.floor(mo / iv) - 1); cursor.setMonth(cursor.getMonth() + skipped * iv); }
-    else if (freq === "yearly") { const yr = rs.getFullYear() - cursor.getFullYear(); skipped = Math.max(0, Math.floor(yr / iv) - 1); cursor.setFullYear(cursor.getFullYear() + skipped * iv); }
-    if (counted && Number.isFinite(skipped)) seen = skipped;
-  }
-  let iter = 0;
-  while (cursor <= re && results.length < 10000 && iter++ < 3000) {
-    if (ruleEnd && cursor > ruleEnd) break;
-    if (counted && seen++ >= Number(rule.count)) break;
-    if (cursor >= rs) results.push(toDateStr(cursor));
-    cursor = advanceCursor(cursor, rule);
-  }
-  return results;
-}
-
 // ─── Render main ──────────────────────────────────────────────────────────
 function updateTitle() {
   const el = document.getElementById("cal-title");
@@ -1767,11 +1725,12 @@ window._dropScope = function(key, scope) {
  * the member dragged does not exist any more, and every scope here would write
  * the rule back on to a row someone has deliberately made a plain event.
  */
-// The override standing in for one date of a series, if there is one. Written
+// The override standing in for one date of a series, if there is one: the one
+// the page draws, when two members each wrote one. Written
 // out at five call sites before this, which is how the edit form came to test
 // for one on a row that never carries it.
 function findOverride(primaryId, occDate) {
-  return localEvents.find(e => e.recurring_event_id === primaryId && e.original_date === occDate);
+  return exceptionsBySeries(localEvents).get(primaryId)?.get(occDate);
 }
 
 function refreshDrop(drop) {
@@ -1807,13 +1766,13 @@ function refreshDrop(drop) {
  * their own to contend on: creating an override INSERTs a row, and
  * `(recurring_event_id, original_date)` carries only a NON-unique index, so
  * two members can each add one for the same occurrence and the expansion —
- * which keys exMap by that date — will quietly draw one and drop the other.
+ * which draws one per date — will quietly draw one and drop the other.
  * Bumping the primary's version makes it the row they contend on instead.
  *
  * A UNIQUE index would be the tighter answer, and is deliberately not taken:
  * the column pair holds live data, so the migration could only be made safe by
- * DELETING one of two member-authored overrides — and which one is visible
- * today depends on list order, so there is no "the wrong one" to pick.
+ * DELETING one of two member-authored overrides. Where two exist, the
+ * later-edited one is drawn (`exceptionsBySeries`).
  */
 
 
@@ -2045,8 +2004,8 @@ async function moveOneOccurrence(primary, ev, occDate, patch, now) {
     //
     // And it SERIALIZES override creation. `original_date` carries only a
     // non-unique index, so nothing in the schema stops two members creating an
-    // override for the same occurrence at once — and the expansion keys exMap
-    // by that date, so the loser is not a visible duplicate but a row that
+    // override for the same occurrence at once — and the expansion draws one
+    // per date, so the loser is not a visible duplicate but a row that
     // silently disappears. Matching `updated_at` and then bumping it makes the
     // primary the row they contend on: the first batch moves the version, the
     // second no longer matches it and rolls back.
