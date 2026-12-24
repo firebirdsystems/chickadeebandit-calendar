@@ -5,7 +5,9 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
-import { addDayStr, attendeeIds, claimSeries, DAY_NAMES, daysBetween, effectiveScope, expandEvents, findMemberConflicts, insertOverride, insertSeries, isDateStr, makeRowReader, moveExceptions, occurrencesInRange, parseLD, parseRule, splitSeriesAt, updateEvent } from "../src/logic.js";
+import * as logic from "../src/logic.js";
+
+const { addDayStr, attendeeIds, byStart, DAY_NAMES, daysBetween, deleteSeriesStatements, effectiveScope, expandEvents, findMemberConflicts, isDateStr, makeRowReader, moveExceptions, parseLD, sameContent, updateEvent } = logic;
 
 const src = readFileSync(new URL("../src/index.html", import.meta.url), "utf8");
 const cut = (from, to) => {
@@ -35,7 +37,7 @@ function page(table, onPage = () => {}) {
     await onPage(++n);
     return answer(200, { rows });
   };
-  return new Function("fetch", "makeRowReader", "findMemberConflicts", "expandEvents", "attendeeIds", "isDateStr", `
+  return new Function("fetch", "makeRowReader", "findMemberConflicts", "expandEvents", "attendeeIds", "isDateStr", "byStart", `
     const DB = "/db", dbError = (res) => Object.assign(new Error("refused"), { status: res.status });
     const addDayStr = () => "2025-11-16", hubToday = () => "2026-12-21";
     const withPendingDrags = (rows) => rows, renderCrossNotice = () => {}, renderPreservingScroll = () => {};
@@ -43,9 +45,9 @@ function page(table, onPage = () => {}) {
     ${code}
     const syncedEvents = [];
     ${cut("function eventsTouching(", "/** What a view draws")}
-    ${cut("async function findConflictsFor(", "/** One conflict as plain text")}
+    ${cut("async function findConflictsFor(", "/** True when the save is not to go ahead")}
     return { db, fail: () => { loadFailed = true; }, open: () => { firstRead = loadLocalEvents(); return firstRead; }, findConflictsFor, loadLocalEvents, loadOlderEvents, ids: () => localEvents.map((e) => e.id) };
-  `)(fetch, makeRowReader, findMemberConflicts, expandEvents, attendeeIds, isDateStr);
+  `)(fetch, makeRowReader, findMemberConflicts, expandEvents, attendeeIds, isDateStr, byStart);
 }
 
 const old = Array.from({ length: 2_500 }, (_, i) => row(`m${String(i).padStart(5, "0")}`, "2020-01-01"));
@@ -86,7 +88,7 @@ describe("deleting an event", () => {
   /** The page's deleteEvent, with the hub's answer decided by `write(page)`. */
   function deleting(write) {
     const shown = [];
-    const p = new Function("write", "shown", "effectiveScope", `
+    const p = new Function("write", "shown", "effectiveScope", "deleteSeriesStatements", `
       let localEvents = [{ id: "a", updated_at: "1" }, { id: "b", updated_at: "1" }];
       const settlePendingDrag = async () => {}, closeModal = () => {}, render = () => {}, renderPreservingScroll = () => {};
       const withPendingDrags = (rows) => rows, showWriteError = (m) => shown.push(m), writeFailed = () => null;
@@ -97,7 +99,7 @@ describe("deleting an event", () => {
       ${cut("async function deleteEvent(", "// ─── Scope picker")}
       page.remove = (id) => deleteEvent(id, "2026-01-01", "all", "1");
       return page;
-    `)(write, shown, effectiveScope);
+    `)(write, shown, effectiveScope, deleteSeriesStatements);
     return { p, shown };
   }
 
@@ -210,14 +212,14 @@ describe("creating an event when the answer is lost", () => {
       if (answer === "lost") throw new Error("no answer");
       return { changed: 1 };
     };
-    const p = new Function("db", "updateEvent", "form", `
+    const p = new Function("db", "updateEvent", "sameContent", "form", `
       let writes = 0, excluded = [], localEvents = [], failed = 0, published = [], told = 0, open = true, modalEl = {};
       const window = {}, ME = { id: "m" }, console = { error() {} };
       const collectFormData = () => ({ title: form.title, start_date: "2026-12-24" }), formSaving = () => modalEl, warnConflicts = async (_f, _d, ids) => { excluded = [...ids]; return false; };
       const formSaveFailed = () => { failed++; }, closeForm = () => { open = false; }, render = () => {}, publishEvent = async (_t, _id, p) => { published.push(p.title); }, showWriteError = () => { told++; };
       ${cut("async function settleCreate(", "// ─── Edit ───")}
       return { press: () => window.submitCreate(), writes: () => writes, excluded: () => excluded, told: () => told, published: () => published, state: () => ({ failed, published: published.length, open, shown: localEvents.map((e) => e.title) }) };
-    `)(fakeDb, updateEvent, form);
+    `)(fakeDb, updateEvent, sameContent, form);
     return { p, table, ids, form };
   }
 
@@ -287,7 +289,8 @@ describe("saving one or more dates of a series from the form", () => {
   /** The rows the page's submitEdit inserts, by column, and the rule it leaves on the series. */
   async function saved(scope, start_date = typed.start_date, deleted = null) {
     let sent, refused;
-    const submit = new Function("claimSeries", "insertOverride", "insertSeries", "moveExceptions", "splitSeriesAt", "updateEvent", "occurrencesInRange", "parseRule", "addDayStr", "deps", `
+    const submit = new Function("logic", "deps", `
+      const { saveDateStatements, saveFollowingStatements, seriesRowIds, startsOnKeptDates } = logic;
       const formSaveFailed = (_form, why) => deps.refused(why), fmtDateShort = (d) => d;
       const window = {}, ME = { id: "m" }, form = {}, modalEl = { edit: deps.edit };
       let localEvents = [deps.primary];
@@ -296,7 +299,7 @@ describe("saving one or more dates of a series from the form", () => {
       const guardedBatch = async (statements) => { deps.sent(statements); return true; };
       ${cut("window.submitEdit = async function", "// ─── Delete ───")}
       return window.submitEdit;
-    `)(claimSeries, insertOverride, insertSeries, moveExceptions, splitSeriesAt, updateEvent, occurrencesInRange, parseRule, addDayStr, {
+    `)(logic, {
       primary, deleted, typed: { ...typed, start_date }, sent: (s) => { sent = s; }, refused: (why) => { refused = why; },
       edit: { primaryId: "s", scope, occDate: "2026-09-28", parentVersion: "1", overrideVersion: "" },
     });
@@ -332,9 +335,9 @@ describe("the page's script", () => {
   it("imports everything of logic.js that it calls", async () => {
     const [, imported] = src.match(/import \{([^}]*)\} from "\.\/logic\.js"/);
     const names = new Set(imported.split(",").map((n) => n.trim()));
-    const script = src.replace(imported, "");
+    const script = src.replace(imported, "").replace(/^\s*(\/\/|\/?\*).*$/gm, "");   // comments name functions too
     const missing = Object.keys(await import("../src/logic.js"))
-      .filter((n) => !names.has(n) && new RegExp(`(?<![.\\w])${n}\\(`).test(script) && !new RegExp(`function ${n}\\(|const ${n} =`).test(script));
+      .filter((n) => !names.has(n) && new RegExp(`(?:\\.{3}|(?<![.\\w]))${n}\\(`).test(script) && !new RegExp(`function ${n}\\(|const ${n} =`).test(script));
     expect(missing).toEqual([]);
   });
 });

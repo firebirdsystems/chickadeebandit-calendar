@@ -1390,3 +1390,320 @@ export function makeRowReader(whole, page, size = 1000) {
     }
   };
 }
+
+// ─── What a load returns ──────────────────────────────────────────────────
+/** The order the events are read in: by day, all-day before timed, then by clock. */
+export function byStart(a, b) {
+  return (a.start_date ?? "").localeCompare(b.start_date ?? "")
+    || (a.start_time == null ? 0 : 1) - (b.start_time == null ? 0 : 1)
+    || (a.start_time ?? "").localeCompare(b.start_time ?? "");
+}
+
+/**
+ * What to tell the member about events that were not read, or null. The hub
+ * says when a fan-out was cut at its ceilings or a source failed; a short list
+ * would otherwise look complete. The same for the household's synced
+ * calendars: unread is not "none".
+ */
+export function shortfallNote(partial, errors) {
+  const apps = partial.includes("cross.calendar_events")
+    ? "Some events from other apps aren't shown — the hub served a partial list."
+    : errors.includes("cross.calendar_events")
+      ? "Events from other apps couldn't be loaded right now."
+      : null;
+  if (!errors.includes("family.calendar")) return apps;
+  if (errors.includes("cross.calendar_events")) return "Synced events and events from other apps couldn't be loaded right now.";
+  return ["Synced calendar events couldn't be loaded right now.", apps].filter(Boolean).join(" ");
+}
+
+/**
+ * A synced or cross-app event as a calendar row. Sources name their fields
+ * differently, so each is looked for under every name in use.
+ *
+ * A synced event's times are instants (UTC); the calendar is drawn on the
+ * household's. An all-day one is a DATE, and is never shifted by a zone.
+ */
+export function syncedEventOf(ev, { timeZone, today }) {
+  const allDay = Boolean(ev.all_day ?? ev.allDay);
+  const startDay = ev.start ?? ev.startAt ?? ev.start_at ?? ev.start_date ?? ev.date ?? ev.scheduled_at;
+  const startClock = ev.start ?? ev.startAt ?? ev.start_at ?? ev.scheduled_at;
+  const endDay = ev.end ?? ev.endAt ?? ev.end_at ?? ev.end_date ?? ev.date ?? ev.scheduled_at;
+  const endClock = ev.end ?? ev.endAt ?? ev.end_at;
+  // The day and the clock are usually read from the same string: each is
+  // converted once.
+  const converted = new Map();
+  const local = iso => {
+    if (allDay) return null;
+    if (!converted.has(iso)) converted.set(iso, zonedDateTime(iso, timeZone));
+    return converted.get(iso);
+  };
+  return {
+    id: ev.id ?? crypto.randomUUID(), title: ev.title ?? ev.summary ?? "Event",
+    description: ev.description ?? "", location: ev.location ?? "",
+    start_date: local(startDay)?.date ?? normalizeDate(startDay, today),
+    start_time: local(startClock)?.time ?? normalizeTime(startClock),
+    end_date: allDay ? allDayEndDate(startDay, endDay, today) : local(endDay)?.date ?? normalizeDate(endDay, today),
+    end_time: local(endClock)?.time ?? normalizeTime(endClock), all_day: allDay ? 1 : 0,
+    color: "#6b7280", organizer_id: (ev.member_ids?.[0]) ?? ev.familyMemberId ?? ev.family_member_id ?? null,
+    calendar_name: ev.calendarName ?? ev.calendar_name ?? null,
+    attendee_ids: ev.member_ids ? JSON.stringify(ev.member_ids) : "[]",
+  };
+}
+
+// ─── What a view draws ────────────────────────────────────────────────────
+/** The events any of these members is on; all of them when none is picked. */
+export function eventsOfMembers(events, picked) {
+  if (!picked.size) return events;
+  return events.filter(ev => { const ids = memberIdsOf(ev); return [...picked].some(id => ids.has(id)); });
+}
+
+/** The order of drawn entries: by the day drawn on, all-day first, then by clock. */
+export function byDrawnOrder(a, b) {
+  const dc = a._date.localeCompare(b._date);
+  if (dc !== 0) return dc;
+  if (a.all_day !== b.all_day) return a.all_day ? -1 : 1;
+  if (a.start_time && b.start_time) return a.start_time.localeCompare(b.start_time);
+  return 0;
+}
+
+/** The heading over a view: the month, week or day it shows. */
+export function periodTitle(viewMode, pivot) {
+  if (viewMode === "month") return `${MONTHS[pivot.getMonth()]} ${pivot.getFullYear()}`;
+  if (viewMode === "week") {
+    const ws = getWeekStart(pivot), we = addDaysObj(ws, 6);
+    const from = `${MONTHS_SHORT[ws.getMonth()]} ${ws.getDate()}`;
+    return ws.getMonth() === we.getMonth()
+      ? `${from} – ${we.getDate()}, ${ws.getFullYear()}`
+      : `${from} – ${MONTHS_SHORT[we.getMonth()]} ${we.getDate()}`;
+  }
+  if (viewMode === "day") return pivot.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
+  return "Upcoming";
+}
+
+/** One day's timed events in side-by-side columns, so no two in a column overlap. */
+export function overlapColumns(dayEvs) {
+  const cols = [];
+  const sorted = [...dayEvs].sort((a, b) => (timeToMins(a.start_time) ?? 0) - (timeToMins(b.start_time) ?? 0));
+  for (const ev of sorted) {
+    const startM = timeToMins(ev.start_time) ?? 0;
+    const col = cols.find(c => {
+      const last = c[c.length - 1];
+      // An event that runs past the day occupies its column to midnight.
+      const lastEnd = last.end_date > last.start_date ? 24 * 60
+        : timeToMins(last.end_time) ?? ((timeToMins(last.start_time) ?? 0) + 60);
+      return startM >= lastEnd;
+    });
+    if (col) col.push(ev); else cols.push([ev]);
+  }
+  return cols;
+}
+
+// ─── Clashes and saves ────────────────────────────────────────────────────
+/** What a clash warning was shown for: the same times and people again is a yes to it. */
+export const clashKey = (d) => JSON.stringify([d.start_date, d.start_time, d.end_date, d.end_time, d.all_day, d.attendee_ids]);
+
+/** One conflict as plain text. Escaped by the caller that needs markup. */
+export function conflictLine({ event: ev, memberIds }, members) {
+  const names = memberIds.map(id => members.find(m => m.id === id)?.name ?? "Someone").join(", ");
+  const time = (ev.all_day || !ev.start_time) ? "all day"
+    : [fmtTime(ev.start_time), fmtTime(ev.end_time)].filter(Boolean).join(" – ");
+  return `${names}: ${ev.title} (${fmtDateShort(ev._date ?? ev.start_date)}, ${time})`;
+}
+
+/** The conflict list as the hub confirm dialog's plain-text description. */
+export function describeConflicts(conflicts, members) {
+  const lines = conflicts.slice(0, 4).map(c => conflictLine(c, members));
+  if (conflicts.length > 4) lines.push(`…and ${conflicts.length - 4} more`);
+  return lines.join("\n");
+}
+
+/** Whether a stored row already says everything the form does. */
+export const sameContent = (row, data) => Object.keys(data).every(k => (row[k] ?? null) === (data[k] ?? null));
+
+/** A series and its exceptions, by id: the rows a write to it never clashes with. */
+export function seriesRowIds(events, primaryId) {
+  return new Set([primaryId, ...events.filter(e => e.recurring_event_id === primaryId).map(e => e.id)]);
+}
+
+/**
+ * The batch with every UPDATE required to match a row.
+ *
+ * A multi-statement batch is always a set of writes that only mean anything
+ * together — cap a series and create its tail, claim a parent and insert its
+ * override — and a batch is atomic against ERRORS, not against a statement
+ * matching nothing. So an unflagged UPDATE in one of these is never a
+ * deliberate "may match zero"; it is the bug, twice found by review and once by
+ * a mutation. Making it the batch's property rather than the caller's is what
+ * stops there being a third.
+ *
+ * UPDATE only, deliberately. DELETE is the one shape here that IS allowed to
+ * match nothing: "this and following" clears the overrides at or after the
+ * split, and a series that simply has none is the ordinary case, not a lost
+ * race. INSERTs are skipped because requireChanges is UPDATE/DELETE-only and
+ * the hub rejects it on anything else. A statement that says requireChanges
+ * itself keeps what it says.
+ */
+export function requireEveryUpdate(statements) {
+  return statements.map(st =>
+    /^\s*UPDATE\b/i.test(st.sql) && st.requireChanges === undefined
+      ? { ...st, requireChanges: true } : st);
+}
+
+// ─── Writes to a series ───────────────────────────────────────────────────
+// Each returns the statements of one batch. The page adds requireEveryUpdate,
+// and passes the id a new row gets and the member (`actor`) writing it.
+
+/**
+ * A dragged series, and the occurrence under the finger with it when that is a
+ * stored exception. Without this, the one box the member actually dragged is
+ * the one box that does not move — its own times outrank the series' — and
+ * "all events" visibly skips it. Two statements, one transaction: a series
+ * moved without its exception is exactly the half-state this avoids.
+ */
+export function moveSeriesStatements(primary, ev, patch, now) {
+  return (isSeriesException(ev) ? [primary, ev] : [primary]).map(row => updateEvent({
+    id: row.id, version: row.updated_at, now,
+    set: { start_time: patch.start_time, end_time: patch.end_time },
+  }));
+}
+
+/**
+ * One dragged date. The primary is claimed first either way.
+ *
+ * With an override already there: an override only means anything while the
+ * series that generates its date still stands, so a parent dissolved or
+ * truncated while the picker was open would leave this write succeeding
+ * against a row that is no longer drawn anywhere — an override is only ever
+ * drawn THROUGH its parent.
+ *
+ * Without one, the INSERT has nothing to guard on — there is no row yet to
+ * narrow a predicate against — so the claim does two jobs. It asserts the
+ * parent is still there: refreshDrop checked that against the LOCAL rows, a
+ * snapshot. And it SERIALIZES override creation: `original_date` carries only
+ * a non-unique index, so nothing in the schema stops two members creating an
+ * override for the same occurrence at once, and the expansion draws one per
+ * date, so the loser silently disappears. The first batch moves the version;
+ * the second no longer matches it and rolls back. The bump is not a side
+ * effect to apologize for: the series did just change, by acquiring an
+ * override.
+ *
+ * `visibility` comes with `...primary` and is not optional (insertOverride).
+ */
+export function moveDateStatements({ primary, existing, ev, occDate, patch, now, id, actor }) {
+  const times = { start_time: patch.start_time, end_time: patch.end_time };
+  return [
+    claimSeries(primary, now),
+    existing
+      ? updateEvent({ id: existing.id, version: existing.updated_at, now, set: times })
+      : insertOverride({ id, primary, occDate, actor, now, values: { ...primary, start_date: ev.start_date, end_date: ev.end_date, ...times } }),
+  ];
+}
+
+/**
+ * A series dragged from one date on: capped before it, and a new one from it.
+ *
+ * The cap must match a row: atomic is not the same as all-or-nothing, and a
+ * cap that matches none — the series deleted, cancelled, or re-sourced since
+ * the grid was drawn — is not an error, so the INSERT would still commit and
+ * the member be told the move failed while a brand new series quietly appears
+ * beside the one they were looking at.
+ */
+export function moveFollowingStatements({ primary, occDate, patch, now, id, actor }) {
+  const { head, tail } = splitSeriesAt(primary, occDate);
+  const { start_date, end_date } = editTargetFor({ primary, scope: "following", occDate });
+  return [
+    updateEvent({ id: primary.id, version: primary.updated_at, now, set: { recurrence: head } }),
+    insertSeries({ id, primary, actor, now,
+      values: { ...primary, start_date, end_date, start_time: patch.start_time, end_time: patch.end_time, recurrence: tail } }),
+    ...moveExceptions(primary, id, occDate),
+  ];
+}
+
+/**
+ * The form's contents for one date of a series.
+ *
+ * Claimed against the PARENT as well as the override itself. Guarding only the
+ * override asks "is this row still as I found it", which stays true after
+ * someone dissolves or re-splits the series out from under it — and an
+ * override whose parent no longer generates that date is drawn nowhere, so the
+ * save would report success for an edit no one can see.
+ */
+export function saveDateStatements({ primary, existing, occDate, data, parentVersion, overrideVersion, now, id, actor }) {
+  const { recurrence: _rule, ...set } = data;   // one date has no rule of its own
+  return [
+    claimSeries(primary, now, parentVersion),
+    existing
+      ? updateEvent({ id: existing.id, version: overrideVersion, now, set })
+      : insertOverride({ id, primary, occDate, actor, now, values: { ...data, organizer_id: primary.organizer_id } }),
+  ];
+}
+
+/**
+ * The form's contents as a new series from `occDate` on, and the old one
+ * capped before it. The form opened on the tail's rule and the occurrence's
+ * own dates (editTargetFor), so what it says is the new series as it stands.
+ */
+export function saveFollowingStatements({ primary, occDate, data, parentVersion, now, id, actor }) {
+  return [
+    updateEvent({ id: primary.id, version: parentVersion, now, set: { recurrence: splitSeriesAt(primary, occDate).head } }),
+    insertSeries({ id, primary, actor, now, values: { ...data, organizer_id: primary.organizer_id } }),
+    ...moveExceptions(primary, id, occDate),
+  ];
+}
+
+/**
+ * Whether a series re-started at `startDate` would be drawn on top of dates the
+ * old one keeps, i.e. its own before `occDate` that were not deleted.
+ * `overrideOn` gives the exception standing in for a date, if there is one.
+ */
+export function startsOnKeptDates(primary, startDate, occDate, overrideOn) {
+  return occurrencesInRange(primary.start_date, parseRule(primary.recurrence), startDate, addDayStr(occDate, -1))
+    .some(day => !overrideOn(day)?.is_cancelled);
+}
+
+/**
+ * An event and any exceptions it has. Two statements, because one `id=? OR
+ * recurring_event_id=?` cannot carry a version: the predicate would have to
+ * match the primary's `updated_at` against the overrides too, and they keep
+ * their own. So the series is deleted under its version and its overrides
+ * follow unconditionally.
+ *
+ * requireChanges is spelled here because requireEveryUpdate flags UPDATEs
+ * only — a DELETE is normally allowed to match nothing, and the second
+ * statement relies on that (a series with no overrides is the ordinary case).
+ * The first is the exception: no primary matched means the version moved, and
+ * the overrides must not be deleted anyway.
+ */
+export function deleteSeriesStatements(primaryId, version) {
+  return [
+    { sql: `DELETE FROM app_calendar__events WHERE id=? AND updated_at=?`, params: [primaryId, version], requireChanges: true },
+    { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=?`, params: [primaryId] },
+  ];
+}
+
+/**
+ * One date of a series, deleted: its override is cancelled, or a cancelled one
+ * is added. Claims the parent too, as saveDateStatements does.
+ *
+ * A cancellation is still an override row, and it carries the series' title,
+ * description and location, so `visibility` comes from the series: the column
+ * defaults to 'everyone', and never being RENDERED is not the same as never
+ * being readable.
+ */
+export function cancelDateStatements({ primary, existing, occDate, parentVersion, overrideVersion, now, id, actor }) {
+  return [
+    claimSeries(primary, now, parentVersion),
+    existing
+      ? updateEvent({ id: existing.id, version: overrideVersion, now, set: { is_cancelled: 1 } })
+      : insertOverride({ id, primary, occDate, actor, now, cancelled: true,
+          values: { ...primary, start_date: occDate, end_date: occDate, organizer_id: actor, attendee_ids: "[]" } }),
+  ];
+}
+
+/** A series ended before `occDate`, with its exceptions from there on. */
+export function deleteFollowingStatements({ primary, occDate, parentVersion, now }) {
+  return [
+    updateEvent({ id: primary.id, version: parentVersion, now, set: { recurrence: splitSeriesAt(primary, occDate).head } }),
+    { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=? AND original_date>=?`, params: [primary.id, occDate] },
+  ];
+}

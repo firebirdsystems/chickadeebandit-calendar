@@ -485,20 +485,18 @@
 <script type="module">
 import { memberColor, initial, esc, isAdult, hubConfirm, searchMatch, hubToday, hubTimeZone, readContext, glyph } from "/hub-sdk.js";
 import {
-  MONTHS, MONTHS_SHORT, DAYS_SHORT, DAYS_ABBR, DAY_NAMES, EVENT_COLORS,
-  p2, toDateStr, parseLD, addDaysObj, addDayStr, todayStr, daysBetween, getWeekStart,
-  timeToMins, fmtTime, fmtDate, fmtDateShort,
-  normalizeDate, normalizeTime, zonedDateTime, allDayEndDate, spreadAcrossDays,
-  describeRecurrence, expandEvents, occurrencesInRange, parseRule, repeatChoice, ruleFromForm, firstChosenDay, isDateStr,
-  memberIdsOf, attendeeIds, findMemberConflicts, searchableFields,
-  eventSpanMins, drawnSpanMins, applyMove, applyResize, isDraggableEvent,
-  applyMoveAcrossDays, pickColumnDate, autoScrollVelocity,
-  isNoopDragPatch, dragChangesDate,
-  isSeriesOccurrence, isSeriesException, dragMayChangeDay, splitSeriesAt, effectiveScope,
-  seriesConflictCandidate,
-  updateEvent, claimSeries, insertOverride, insertSeries, moveExceptions, editTargetFor, dropIsStale,
-  createPendingDrags,
-  exceptionsBySeries, makeRowReader,
+  DAYS_SHORT, DAYS_ABBR, DAY_NAMES, EVENT_COLORS, p2, toDateStr, parseLD, addDaysObj, addDayStr,
+  todayStr, daysBetween, getWeekStart, fmtTime, fmtDate, fmtDateShort, spreadAcrossDays,
+  describeRecurrence, expandEvents, parseRule, repeatChoice, ruleFromForm, firstChosenDay,
+  isDateStr, memberIdsOf, attendeeIds, findMemberConflicts, searchableFields, eventSpanMins,
+  drawnSpanMins, applyResize, isDraggableEvent, applyMoveAcrossDays, pickColumnDate,
+  autoScrollVelocity, isNoopDragPatch, dragChangesDate, dragMayChangeDay, effectiveScope,
+  seriesConflictCandidate, updateEvent, editTargetFor, dropIsStale, createPendingDrags,
+  exceptionsBySeries, makeRowReader, byStart, syncedEventOf, shortfallNote, eventsOfMembers, byDrawnOrder,
+  periodTitle, overlapColumns, clashKey, conflictLine, describeConflicts, sameContent, seriesRowIds,
+  requireEveryUpdate, moveSeriesStatements, moveDateStatements, moveFollowingStatements,
+  saveDateStatements, saveFollowingStatements, startsOnKeptDates, deleteSeriesStatements,
+  cancelDateStatements, deleteFollowingStatements,
 } from "./logic.js";
 
 const CONTEXT = window.__CONTEXT_URL ?? "";
@@ -726,11 +724,7 @@ async function loadLocalEvents(exceptId = null) {
   // Patched BEFORE the sort: a restored patch changes start_time and, for a
   // cross-day drag, start_date — which is the SQL's first sort key — and
   // localEvents is expected to be in the order the SQL asked for.
-  localEvents = withPendingDrags(rows ?? [], exceptId).sort((a, b) =>
-    (a.start_date ?? "").localeCompare(b.start_date ?? "")
-    || (a.start_time == null ? 0 : 1) - (b.start_time == null ? 0 : 1)
-    || (a.start_time ?? "").localeCompare(b.start_time ?? "")
-  );
+  localEvents = withPendingDrags(rows ?? [], exceptId).sort(byStart);
 }
 async function loadSyncedEvents() {
   if (!CONTEXT) return;
@@ -738,53 +732,14 @@ async function loadSyncedEvents() {
     const { data, partial, errors } = await readContext(["family.calendar", "cross.calendar_events"]);
     const raw            = data["family.calendar"] ?? [];
     const crossAppEvents = data["cross.calendar_events"] ?? [];
-    // The hub says when a fan-out was cut at its ceilings or a source failed;
-    // a short list would otherwise look complete. Rendered in render().
-    crossAppShortfall = partial.includes("cross.calendar_events")
-      ? "Some events from other apps aren't shown — the hub served a partial list."
-      : errors.includes("cross.calendar_events")
-        ? "Events from other apps couldn't be loaded right now."
-        : null;
-    // The same for the household's synced calendars: unread is not "none".
-    if (errors.includes("family.calendar")) {
-      crossAppShortfall = errors.includes("cross.calendar_events")
-        ? "Synced events and events from other apps couldn't be loaded right now."
-        : ["Synced calendar events couldn't be loaded right now.", crossAppShortfall].filter(Boolean).join(" ");
-    }
+    crossAppShortfall = shortfallNote(partial, errors);   // shown by render()
     const timeZone = hubTimeZone();
-    const normalizeBase = ev => {
-      const allDay = Boolean(ev.all_day ?? ev.allDay);
-      const startDay = ev.start ?? ev.startAt ?? ev.start_at ?? ev.start_date ?? ev.date ?? ev.scheduled_at;
-      const startClock = ev.start ?? ev.startAt ?? ev.start_at ?? ev.scheduled_at;
-      const endDay = ev.end ?? ev.endAt ?? ev.end_at ?? ev.end_date ?? ev.date ?? ev.scheduled_at;
-      const endClock = ev.end ?? ev.endAt ?? ev.end_at;
-      // A synced event's times are instants (UTC); the calendar is drawn on the
-      // household's. An all-day one is a DATE, and is never shifted by a zone.
-      // The day and the clock are usually read from the same string: each is
-      // converted once.
-      const converted = new Map();
-      const local = iso => {
-        if (allDay) return null;
-        if (!converted.has(iso)) converted.set(iso, zonedDateTime(iso, timeZone));
-        return converted.get(iso);
-      };
-      return {
-      id: ev.id ?? crypto.randomUUID(), title: ev.title ?? ev.summary ?? "Event",
-      description: ev.description ?? "", location: ev.location ?? "",
-      start_date: local(startDay)?.date ?? normalizeDate(startDay, hubToday()),
-      start_time: local(startClock)?.time ?? normalizeTime(startClock),
-      end_date: allDay ? allDayEndDate(startDay, endDay, hubToday()) : local(endDay)?.date ?? normalizeDate(endDay, hubToday()),
-      end_time: local(endClock)?.time ?? normalizeTime(endClock), all_day: allDay ? 1 : 0,
-      color: "#6b7280", organizer_id: (ev.member_ids?.[0]) ?? ev.familyMemberId ?? ev.family_member_id ?? null,
-      calendar_name: ev.calendarName ?? ev.calendar_name ?? null,
-      attendee_ids: ev.member_ids ? JSON.stringify(ev.member_ids) : "[]",
-      };
-    };
+    const where = { timeZone, today: hubToday() };
     const { rows: hidden } = await db(`SELECT event_id FROM app_calendar__hidden_synced_events`);
     const hiddenIds = new Set((hidden ?? []).map(r => r.event_id));
     const allSynced = [
-      ...raw.map(ev => ({ ...normalizeBase(ev), source: "synced" })),
-      ...crossAppEvents.map(ev => ({ ...normalizeBase(ev), source: "cross-app", color: "#0369a1", source_label: ev.source_label ?? null })),
+      ...raw.map(ev => ({ ...syncedEventOf(ev, where), source: "synced" })),
+      ...crossAppEvents.map(ev => ({ ...syncedEventOf(ev, where), source: "cross-app", color: "#0369a1", source_label: ev.source_label ?? null })),
     ];
     syncedEvents = allSynced.filter(ev => !hiddenIds.has(ev.id));
   } catch {
@@ -805,35 +760,13 @@ function eventsTouching(rangeStart, rangeEnd) {
 function eventsForRange(rangeStart, rangeEnd) {
   if (heldFrom && rangeStart < heldFrom) loadOlderEvents();
   const drawn = spreadAcrossDays(eventsTouching(rangeStart, rangeEnd), rangeStart, rangeEnd);
-  const visible = memberFilter.size
-    ? drawn.filter(ev => { const ids = memberIdsOf(ev); return [...memberFilter].some(id => ids.has(id)); })
-    : drawn;
-  return visible.sort((a, b) => {
-    const dc = a._date.localeCompare(b._date);
-    if (dc !== 0) return dc;
-    if (a.all_day !== b.all_day) return a.all_day ? -1 : 1;
-    if (a.start_time && b.start_time) return a.start_time.localeCompare(b.start_time);
-    return 0;
-  });
+  return eventsOfMembers(drawn, memberFilter).sort(byDrawnOrder);
 }
 // ─── Render main ──────────────────────────────────────────────────────────
 function updateTitle() {
   const el = document.getElementById("cal-title");
   if (!el) return;
-  if (viewMode === "month") {
-    el.textContent = `${MONTHS[pivot.getMonth()]} ${pivot.getFullYear()}`;
-  } else if (viewMode === "week") {
-    const ws = getWeekStart(pivot);
-    const we = addDaysObj(ws, 6);
-    if (ws.getMonth() === we.getMonth())
-      el.textContent = `${MONTHS_SHORT[ws.getMonth()]} ${ws.getDate()} – ${we.getDate()}, ${ws.getFullYear()}`;
-    else
-      el.textContent = `${MONTHS_SHORT[ws.getMonth()]} ${ws.getDate()} – ${MONTHS_SHORT[we.getMonth()]} ${we.getDate()}`;
-  } else if (viewMode === "day") {
-    el.textContent = pivot.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
-  } else {
-    el.textContent = "Upcoming";
-  }
+  el.textContent = periodTitle(viewMode, pivot);
   document.querySelectorAll(".view-toggle button").forEach(b => b.classList.remove("active"));
   const btn = document.getElementById(`vbtn-${viewMode}`);
   if (btn) btn.classList.add("active");
@@ -996,22 +929,7 @@ function renderTimeGrid(dates) {
     const isT = ds === today;
     const dayEvs = timedByDate[ds] ?? [];
 
-    // Simple overlap detection: group into columns
-    const cols = [];
-    const sorted = [...dayEvs].sort((a,b) => (timeToMins(a.start_time)??0) - (timeToMins(b.start_time)??0));
-    for (const ev of sorted) {
-      const startM = timeToMins(ev.start_time) ?? 0;
-      const endM   = timeToMins(ev.end_time) ?? (startM + 60);
-      let placed = false;
-      for (const col of cols) {
-        const last = col[col.length - 1];
-        // An event that runs past the day occupies its column to midnight.
-        const lastEnd = last.end_date > last.start_date ? 24 * 60
-          : timeToMins(last.end_time) ?? ((timeToMins(last.start_time) ?? 0) + 60);
-        if (startM >= lastEnd) { col.push(ev); placed = true; break; }
-      }
-      if (!placed) cols.push([ev]);
-    }
+    const cols = overlapColumns(dayEvs);
     const nCols = cols.length || 1;
 
     const evHtml = cols.flatMap((col, ci) => col.map(ev => {
@@ -1623,7 +1541,7 @@ async function runDragCommit(ev, patch, entry) {
     const conflicts = await findConflictsFor({ ...ev, ...full }, new Set([ev.id]));
     if (conflicts.length) {
       const ok = await hubConfirm("Schedule conflict", {
-        description: describeConflicts(conflicts),
+        description: describeConflicts(conflicts, members),
         confirmLabel: "Move anyway",
       });
       if (!ok) {
@@ -1868,9 +1786,7 @@ async function guardedBatch(statements) {
   // race. INSERTs are skipped because requireChanges is UPDATE/DELETE-only and
   // the hub rejects it on anything else. A statement that says requireChanges
   // itself keeps what it says.
-  const guarded = statements.map(st =>
-    /^\s*UPDATE\b/i.test(st.sql) && st.requireChanges === undefined
-      ? { ...st, requireChanges: true } : st);
+  const guarded = requireEveryUpdate(statements);
   try {
     await dbBatch(guarded);
     // Nothing to inspect in the results: a guard that matched nothing has
@@ -1918,10 +1834,7 @@ async function runSeriesDragCommit(drop, scope) {
     // form has for the same scopes — a check that spans "all events" would
     // have to expand the whole series — and it is the date the member is
     // looking at.
-    const seriesIds = new Set([
-      primaryId,
-      ...localEvents.filter(e => e.recurring_event_id === primaryId).map(e => e.id),
-    ]);
+    const seriesIds = seriesRowIds(localEvents, primaryId);
     // Decided before the conflict check, because WHICH rows a scope writes is
     // what the check has to be run against.
     const wholeSeries = effectiveScope(scope, primary, occDate) === "all";
@@ -1931,7 +1844,7 @@ async function runSeriesDragCommit(drop, scope) {
     const conflicts = await findConflictsFor(candidate, seriesIds);
     if (conflicts.length) {
       const ok = await hubConfirm("Schedule conflict", {
-        description: describeConflicts(conflicts),
+        description: describeConflicts(conflicts, members),
         confirmLabel: "Move anyway",
       });
       if (!ok) { renderPreservingScroll(); return; }
@@ -1979,27 +1892,9 @@ async function runSeriesDragCommit(drop, scope) {
  * plaintext, which is what lets it be a predicate at all.
  */
 async function moveWholeSeries(primary, ev, patch, now) {
-  const moveTo = row => updateEvent({
-    id: row.id, version: row.updated_at, now,
-    set: { start_time: patch.start_time, end_time: patch.end_time },
-  });
-  // The occurrence under the finger is written alongside the series when it is
-  // a stored exception. Without this, the one box the member actually dragged
-  // is the one box that does not move — its own times outrank the series' — and
-  // "all events" visibly skips it. Two statements, one transaction: a series
-  // moved without its exception is exactly the half-state this avoids.
-  if (!isSeriesException(ev)) {
-    const stmt = moveTo(primary);
-    return didApply(await db(stmt.sql, stmt.params));
-  }
-  // requireChanges on BOTH, not a check on the results afterwards. Either
-  // guarded UPDATE can match nothing on its own — the series deleted, the
-  // override cancelled — and reading that back after the fact detects a series
-  // moved without its exception without being able to undo it.
-  return guardedBatch([
-    moveTo(primary),
-    moveTo(ev),
-  ]);
+  const moves = moveSeriesStatements(primary, ev, patch, now);
+  if (moves.length > 1) return guardedBatch(moves);
+  return didApply(await db(moves[0].sql, moves[0].params));
 }
 
 /**
@@ -2015,55 +1910,9 @@ async function moveWholeSeries(primary, ev, patch, now) {
  * later edit may move.
  */
 async function moveOneOccurrence(primary, ev, occDate, patch, now) {
-  const existing = findOverride(primary.id, occDate);
-  if (existing) {
-    // Claims the parent as well, for the reason the edit form's matching
-    // branch gives: an override only means anything while the series that
-    // generates its date still stands, so a parent dissolved or truncated
-    // while the picker was open would leave this write succeeding against a
-    // row that is no longer drawn anywhere — and an override is only ever
-    // drawn THROUGH its parent.
-    return guardedBatch([
-      claimSeries(primary, now),
-      updateEvent({
-        id: existing.id, version: existing.updated_at, now,
-        set: { start_time: patch.start_time, end_time: patch.end_time },
-      }),
-    ]);
-  }
-  // `visibility` is carried explicitly and is not optional. The column defaults
-  // to 'everyone' and the row policy reads it, so an override created for a
-  // series that is NOT 'everyone' would be published to the whole household by
-  // a gesture that only meant to move it by an hour. The app's own form writes
-  // no other value today, but seeds, automations and imports all can.
-  return guardedBatch([
-    // The INSERT has nothing to guard on — there is no row yet to narrow a
-    // predicate against — so the primary is touched first, under
-    // requireChanges, and does two jobs.
-    //
-    // It asserts the parent is still there. refreshDrop checked the same thing
-    // against the LOCAL rows, which is a snapshot; a delete landing between
-    // that check and this write would leave an override whose parent is gone,
-    // and an override is only ever drawn THROUGH its parent — so the row would
-    // be invisible in every view and impossible to remove.
-    //
-    // And it SERIALIZES override creation. `original_date` carries only a
-    // non-unique index, so nothing in the schema stops two members creating an
-    // override for the same occurrence at once — and the expansion draws one
-    // per date, so the loser is not a visible duplicate but a row that
-    // silently disappears. Matching `updated_at` and then bumping it makes the
-    // primary the row they contend on: the first batch moves the version, the
-    // second no longer matches it and rolls back.
-    //
-    // The bump is not a side effect to apologize for: the series did just
-    // change, by acquiring an override.
-    claimSeries(primary, now),
-    insertOverride({
-      id: crypto.randomUUID(), primary, occDate, actor: ME?.id ?? null, now,
-      values: { ...primary, start_date: ev.start_date, end_date: ev.end_date,
-                start_time: patch.start_time, end_time: patch.end_time },
-    }),
-  ]);
+  return guardedBatch(moveDateStatements({
+    primary, existing: findOverride(primary.id, occDate), ev, occDate, patch, now, id: crypto.randomUUID(), actor: ME?.id ?? null,
+  }));
 }
 
 /**
@@ -2078,27 +1927,7 @@ async function moveOneOccurrence(primary, ev, occDate, patch, now) {
  * cancelled date does not come back.
  */
 async function moveFollowing(primary, occDate, patch, now) {
-  const { head, tail } = splitSeriesAt(primary, occDate);
-  const newId = crypto.randomUUID();
-  const { start_date, end_date } = editTargetFor({ primary, scope: "following", occDate });
-  return guardedBatch([
-    // requireChanges, because atomic is not the same as all-or-nothing here: a
-    // cap that matches no rows — the series deleted, cancelled, or re-sourced
-    // since the grid was drawn — is not an error, so without this the INSERT
-    // below still commits and the member is told the move failed while a brand
-    // new series quietly appears beside the one they were looking at.
-    updateEvent({ id: primary.id, version: primary.updated_at, now,
-      set: { recurrence: head } }),
-    // Same reason as the override INSERT: the tail of a series that is not
-    // 'everyone' must not become 'everyone' because someone dragged it.
-    insertSeries({
-      id: newId, primary, actor: ME?.id ?? null, now,
-      values: { ...primary, start_date, end_date,
-                start_time: patch.start_time, end_time: patch.end_time,
-                recurrence: tail },
-    }),
-    ...moveExceptions(primary, newId, occDate),
-  ]);
+  return guardedBatch(moveFollowingStatements({ primary, occDate, patch, now, id: crypto.randomUUID(), actor: ME?.id ?? null }));
 }
 
 let dragErrorTimer = null;
@@ -2442,7 +2271,6 @@ window.toggleEndFields = function(type) {
 // button to "… anyway"; the second click proceeds, if it is still for the same
 // times and people (`clashKey`). Reset on every modal open.
 let conflictAck = null;
-const clashKey = (d) => JSON.stringify([d.start_date, d.start_time, d.end_date, d.end_time, d.all_day, d.attendee_ids]);
 /**
  * Attendees double-booked by a proposed change. Detection only — no DOM — so
  * the modal warning and the drag confirmation ask the same question of the
@@ -2454,21 +2282,6 @@ async function findConflictsFor(data, excludeIds = new Set()) {
   await eventsReady(data.start_date);   // throws if it cannot be, and the change is then not sent
   const pool = eventsTouching(data.start_date, data.end_date || data.start_date);
   return findMemberConflicts(data, attendees, pool, excludeIds);
-}
-
-/** One conflict as plain text. Escaped by the caller that needs markup. */
-function conflictLine({ event: ev, memberIds }) {
-  const names = memberIds.map(id => members.find(m => m.id === id)?.name ?? "Someone").join(", ");
-  const time = (ev.all_day || !ev.start_time) ? "all day"
-    : [fmtTime(ev.start_time), fmtTime(ev.end_time)].filter(Boolean).join(" – ");
-  return `${names}: ${ev.title} (${fmtDateShort(ev._date ?? ev.start_date)}, ${time})`;
-}
-
-/** The conflict list as the hub confirm dialog's plain-text description. */
-function describeConflicts(conflicts) {
-  const lines = conflicts.slice(0, 4).map(conflictLine);
-  if (conflicts.length > 4) lines.push(`…and ${conflicts.length - 4} more`);
-  return lines.join("\n");
 }
 
 /** True when the save is not to go ahead: a warning is showing, or the form is gone. */
@@ -2483,7 +2296,7 @@ async function warnConflicts(form, data, excludeIds = new Set()) {
     return false;
   }
   formReady(form);
-  const items = conflicts.slice(0, 4).map(c => `<li>${esc(conflictLine(c))}</li>`).join("");
+  const items = conflicts.slice(0, 4).map(c => `<li>${esc(conflictLine(c, members))}</li>`).join("");
   const extra = conflicts.length > 4 ? `<li>…and ${conflicts.length - 4} more</li>` : "";
   let box = document.getElementById("conflict-warning");
   if (!box) {
@@ -2571,7 +2384,6 @@ async function settleCreate(form, data, err) {
   if (!changed) throw err;
   return { ...stored, ...data, updated_at: now };
 }
-const sameContent = (row, data) => Object.keys(data).every(k => (row[k] ?? null) === (data[k] ?? null));
 window.submitCreate = async function() {
   const data = collectFormData();
   if (!data.title) { document.getElementById("ef-title").focus(); return; }
@@ -2693,7 +2505,7 @@ window.submitEdit = async function() {
   // interaction. Gating the write itself is what actually holds the invariant:
   // no mutation of an event proceeds while a drag on it is unresolved.
   await settlePendingDrag(primaryId);
-  const seriesIds = new Set([primaryId, ...localEvents.filter(e => e.recurring_event_id === primaryId).map(e => e.id)]);
+  const seriesIds = seriesRowIds(localEvents, primaryId);
   try {
     if (await warnConflicts(form, data, seriesIds)) return;
   } catch (err) {
@@ -2748,55 +2560,21 @@ window.submitEdit = async function() {
   // claims the series at the version this form was built from; see claimSeries.
   let applied = true;
   if (scope === "this") {
-    const existing = findOverride(primaryId, occDate);
-    if (existing) {
-      // Claimed against the PARENT as well as itself. Guarding only the
-      // override asks "is this row still as I found it", which stays true
-      // after someone dissolves or re-splits the series out from under it —
-      // and an override whose parent no longer generates that date is drawn
-      // nowhere, so the save would report success for an edit no one can see.
-      // The series is the thing being contended on, so it is the thing to
-      // claim; requireChanges on both makes either one losing roll back both.
-      applied = await guardedBatch([
-        claimSeries(primary, now, parentVersion),
-        updateEvent({ id: existing.id, version: overrideVersion, now,
-          set: { title: data.title, description: data.description, location: data.location,
-               start_date: data.start_date, start_time: data.start_time,
-               end_date: data.end_date, end_time: data.end_time,
-               all_day: data.all_day, color: data.color, attendee_ids: data.attendee_ids } }),
-      ]).catch(() => null);
-    } else {
-      const exId = crypto.randomUUID();
-      // visibility is carried from the series for the reason the drag paths
-      // give: the column defaults to 'everyone' and the row policy reads it,
-      // so an override of a non-'everyone' series would publish that date.
-      applied = await guardedBatch([
-        claimSeries(primary, now, parentVersion),
-        insertOverride({ id: exId, primary, occDate, actor: ME?.id ?? null, now,
-          values: { ...data, organizer_id: primary.organizer_id } }),
-      ]).catch(() => null);
-    }
+    applied = await guardedBatch(saveDateStatements({
+      primary, existing: findOverride(primaryId, occDate), occDate, data, parentVersion, overrideVersion, now,
+      id: crypto.randomUUID(), actor: ME?.id ?? null,
+    })).catch(() => null);
   } else if (scope === "following") {
     // The form opened on the tail's rule and the occurrence's own dates
     // (editTargetFor), so what it says now is the new series as it stands.
     // Started before dates the old one keeps, it would be drawn on top of them.
-    if (occurrencesInRange(primary.start_date, parseRule(primary.recurrence), data.start_date, addDayStr(occDate, -1))
-      .some(day => !findOverride(primaryId, day)?.is_cancelled)) {
+    if (startsOnKeptDates(primary, data.start_date, occDate, (day) => findOverride(primaryId, day))) {
       formSaveFailed(form, `This event already happens between that day and ${fmtDateShort(occDate)}. Choose a later start, or edit all events instead.`);
       return;
     }
-    const newId = crypto.randomUUID();
-    // requireChanges on the cap, for the reason moveFollowing gives: a batch
-    // is atomic against ERRORS, and a cap matching no rows is not an error —
-    // so without it the new series is created beside a series that was never
-    // capped, and the two generate over the top of each other.
-    applied = await guardedBatch([
-      updateEvent({ id: primaryId, version: parentVersion, now,
-        set: { recurrence: splitSeriesAt(primary, occDate).head } }),
-      insertSeries({ id: newId, primary, actor: ME?.id ?? null, now,
-        values: { ...data, organizer_id: primary.organizer_id } }),
-      ...moveExceptions(primary, newId, occDate),
-    ]).catch(() => null);
+    applied = await guardedBatch(saveFollowingStatements({
+      primary, occDate, data, parentVersion, now, id: crypto.randomUUID(), actor: ME?.id ?? null,
+    })).catch(() => null);
   }
   if (applied === null) { formSaveFailed(form); return; }
   closeForm(form);
@@ -2843,21 +2621,7 @@ async function deleteEvent(primaryId, occDate, scope, parentVersion, overrideVer
     localEvents = localEvents.filter(e => !isDeleted(e));
     closeModal();
     render();
-    // Two statements, because one `id=? OR recurring_event_id=?` cannot carry
-    // a version: the predicate would have to match the primary's `updated_at`
-    // against the overrides too, and they keep their own. So the series is
-    // deleted under its version and its overrides follow unconditionally.
-    //
-    // requireChanges is spelled here rather than left to guardedBatch, which
-    // flags UPDATEs only — a DELETE is normally allowed to match nothing, and
-    // the second statement below relies on that (a series with no overrides is
-    // the ordinary case). This one is the exception: no primary matched means
-    // the version moved, and the overrides must not be deleted anyway.
-    const applied = await guardedBatch([
-      { sql: `DELETE FROM app_calendar__events WHERE id=? AND updated_at=?`,
-        params: [primaryId, parentVersion], requireChanges: true },
-      { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=?`, params: [primaryId] },
-    ]).catch(writeFailed);
+    const applied = await guardedBatch(deleteSeriesStatements(primaryId, parentVersion)).catch(writeFailed);
     if (applied === null) {
       // Only these rows go back, not the whole list as it was: a load may have
       // finished since.
@@ -2880,37 +2644,12 @@ async function deleteEvent(primaryId, occDate, scope, parentVersion, overrideVer
   // recurrence write; see claimSeries.
   let applied = true;
   if (scope === "this") {
-    const existing = findOverride(primaryId, occDate);
-    if (existing) {
-      // Claims the parent too, for the reason submitEdit's matching branch
-      // gives: cancelling an override only means anything while the series
-      // that generates that date still stands.
-      applied = await guardedBatch([
-        claimSeries(primary, now, parentVersion),
-        updateEvent({ id: existing.id, version: overrideVersion, now,
-          set: { is_cancelled: 1 } }),
-      ]).catch(writeFailed);
-    } else {
-      const exId = crypto.randomUUID();
-      // A cancellation is still an override row, and it carries the series'
-      // title, description and location. `visibility` comes from the series
-      // for exactly the reason the other three INSERTs give — the column
-      // defaults to 'everyone', so a private series' details would land in a
-      // row the whole household can read. Never being RENDERED is not the same
-      // as never being readable.
-      applied = await guardedBatch([
-        claimSeries(primary, now, parentVersion),
-        insertOverride({ id: exId, primary, occDate, actor: ME?.id ?? null, now, cancelled: true,
-          values: { ...primary, start_date: occDate, end_date: occDate,
-                    organizer_id: ME?.id ?? null, attendee_ids: "[]" } }),
-      ]).catch(writeFailed);
-    }
+    applied = await guardedBatch(cancelDateStatements({
+      primary, existing: findOverride(primaryId, occDate), occDate, parentVersion, overrideVersion, now,
+      id: crypto.randomUUID(), actor: ME?.id ?? null,
+    })).catch(writeFailed);
   } else if (scope === "following") {
-    applied = await guardedBatch([
-      updateEvent({ id: primaryId, version: parentVersion, now,
-        set: { recurrence: splitSeriesAt(primary, occDate).head } }),
-      { sql: `DELETE FROM app_calendar__events WHERE recurring_event_id=? AND original_date>=?`, params: [primaryId, occDate] },
-    ]).catch(writeFailed);
+    applied = await guardedBatch(deleteFollowingStatements({ primary, occDate, parentVersion, now })).catch(writeFailed);
   }
   if (applied === null) { render(); return; }
   await finishSeriesWrite(applied, "deleted");
